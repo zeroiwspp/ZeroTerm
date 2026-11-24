@@ -1,0 +1,56 @@
+# ZeroTerm Configuration (%APPDATA%\ZeroTerm\config.toml)
+
+[window]
+cols = 120
+rows = 34
+padding = 8
+opacity = 0.96
+backdrop = "mica" # "none", "mica", "acrylic"
+title_format = "ZeroTerm"
+
+[font]
+family = "Cascadia Mono"
+fallback = "Consolas"
+size = 11.5
+line_height = 1.15
+
+[terminal]
+scrollback_lines = 10000
+cursor_style = "block" # "block", "beam", "underline"
+cursor_blink = true
+copy_on_select = false
+term = "xterm-256color"
+
+[ssh]
+keepalive_interval_sec = 30
+connect_timeout_sec = 10
+strict_host_key_checking = true # true = TOFU prompt + hard reject on mismatch
+
+[colors]
+background = "#0D1117"
+foreground = "#E6EDF3"
+cursor = "#58A6FF"
+selection_bg = "#264F78"
+tab_bar_bg = "#161B22"
+tab_active_bg = "#0D1117"
+tab_active_fg = "#E6EDF3"
+tab_inactive_fg = "#8B949E"
+accent = "#58A6FF"
+
+# Standard 16 ANSI colors (0-7 normal, 8-15 bright)
+palette = [
+  "#484F58", "#FF7B72", "#3FB950", "#D29922", "#58A6FF", "#BC8CFF", "#39C5CF", "#B1BAC4",
+  "#6E7681", "#FFA198", "#56D364", "#E3B341", "#79C0FF", "#D2A8FF", "#56D4DD", "#F0F6FC"
+]
+
+[keybinds]
+copy = "Ctrl+Shift+C"
+paste = "Ctrl+Shift+V"
+new_profile_dialog = "Ctrl+Shift+P"
+close_tab = "Ctrl+Shift+W"
+next_tab = "Ctrl+Tab"
+prev_tab = "Ctrl+Shift+Tab"
+reload_config = "Ctrl+Shift+R"
+font_increase = "Ctrl+="
+font_decrease = "Ctrl+-"
+font_reset = "Ctrl+0"

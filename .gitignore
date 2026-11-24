@@ -1,0 +1,9 @@
+build/
+out/
+.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
+vcpkg_installed/
+compile_commands.json
