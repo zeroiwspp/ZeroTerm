@@ -3,6 +3,7 @@
 </p>
 
 <h1 align="center">ZeroTerm</h1>
+<h2 align="center">Zero bloat. Zero telemetry. Zero bullshit.</h2>
 
 <p align="center">
   <strong>A fast, standalone, zero-dependency native Windows SSH, SFTP &amp; local terminal client.</strong><br/>
