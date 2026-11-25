@@ -320,6 +320,14 @@ void SftpView::render(
         y += bh + 8.0f;
     }
 
+    const auto draw_centered = [&](std::wstring_view text, IDWriteTextFormat* fmt, D2D1_RECT_F rc) {
+        if (!fmt || text.empty()) return;
+        const auto prev = fmt->GetTextAlignment();
+        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        target->DrawTextW(text.data(), static_cast<UINT32>(text.size()), fmt, rc, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        fmt->SetTextAlignment(prev);
+    };
+
     // ---- 3. Action toolbar (Upload, New Folder, Hidden toggle, Filter box) ----
     {
         const float bh = 26.0f;
@@ -331,8 +339,7 @@ void SftpView::render(
         brush->SetColor(to_d2d(config.colors.accent, is_hovered(ulid) ? 0.95f : 0.80f));
         target->FillRoundedRectangle(D2D1::RoundedRect(up_rc, 5.0f, 5.0f), brush);
         brush->SetColor(D2D1::ColorF(0.05f, 0.07f, 0.10f, 1.0f));
-        target->DrawTextW(L"↑ Upload", 8, fonts.body_bold,
-                          D2D1::RectF(up_rc.left + 8.0f, up_rc.top, up_rc.right - 4.0f, up_rc.bottom), brush);
+        draw_centered(L"↑ Upload", fonts.body_bold, up_rc);
         bx += 78.0f;
 
         // New Folder button
@@ -341,8 +348,7 @@ void SftpView::render(
         brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, is_hovered(mkid) ? 0.14f : 0.07f));
         target->FillRoundedRectangle(D2D1::RoundedRect(mk_rc, 5.0f, 5.0f), brush);
         brush->SetColor(to_d2d(is_hovered(mkid) ? config.colors.foreground : config.colors.tab_active_fg));
-        target->DrawTextW(L"+ Folder", 8, fonts.sub,
-                          D2D1::RectF(mk_rc.left + 12.0f, mk_rc.top, mk_rc.right - 4.0f, mk_rc.bottom), brush);
+        draw_centered(L"+ Folder", fonts.sub, mk_rc);
         bx += 92.0f;
 
         // Hidden files (.dotfiles) toggle
@@ -359,8 +365,7 @@ void SftpView::render(
             target->FillRoundedRectangle(D2D1::RoundedRect(hid_rc, 5.0f, 5.0f), brush);
             brush->SetColor(to_d2d(config.colors.tab_inactive_fg));
         }
-        target->DrawTextW(L".*", 2, fonts.mono,
-                          D2D1::RectF(hid_rc.left + 9.0f, hid_rc.top, hid_rc.right, hid_rc.bottom), brush);
+        draw_centered(L".*", fonts.mono, hid_rc);
         bx += 40.0f;
 
         // Filter search input (remaining width)
@@ -439,15 +444,13 @@ void SftpView::render(
         target->FillRoundedRectangle(D2D1::RoundedRect(ok_rc, 4.0f, 4.0f), brush);
         brush->SetColor(is_del ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f) : D2D1::ColorF(0.05f, 0.07f, 0.10f, 1.0f));
         const std::wstring ok_lbl = is_del ? L"Delete" : (prompt_kind_ == InlinePrompt::Mkdir ? L"Create" : L"Save");
-        target->DrawTextW(ok_lbl.c_str(), static_cast<UINT32>(ok_lbl.size()), fonts.body_bold,
-                          D2D1::RectF(ok_rc.left + 8.0f, ok_rc.top, ok_rc.right, ok_rc.bottom), brush);
+        draw_centered(ok_lbl, fonts.body_bold, ok_rc);
 
         // Cancel button
         brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, is_hovered(can_id) ? 0.16f : 0.08f));
         target->FillRoundedRectangle(D2D1::RoundedRect(cancel_rc, 4.0f, 4.0f), brush);
         brush->SetColor(to_d2d(config.colors.foreground));
-        target->DrawTextW(L"Cancel", 6, fonts.sub,
-                          D2D1::RectF(cancel_rc.left + 8.0f, cancel_rc.top, cancel_rc.right, cancel_rc.bottom), brush);
+        draw_centered(L"Cancel", fonts.sub, cancel_rc);
 
         y += ph + 8.0f;
     }
@@ -709,8 +712,7 @@ void SftpView::render(
             brush->SetColor(D2D1::ColorF(0.95f, 0.35f, 0.35f, is_hovered(cid) ? 0.30f : 0.16f));
             target->FillRoundedRectangle(D2D1::RoundedRect(can_rc, 4.0f, 4.0f), brush);
             brush->SetColor(D2D1::ColorF(1.0f, 0.72f, 0.70f, 1.0f));
-            target->DrawTextW(L"Cancel", 6, fonts.sub,
-                              D2D1::RectF(can_rc.left + 8.0f, can_rc.top, can_rc.right, can_rc.bottom), brush);
+            draw_centered(L"Cancel", fonts.sub, can_rc);
 
             brush->SetColor(to_d2d(config.colors.foreground));
             target->DrawTextW(wl.c_str(), static_cast<UINT32>(wl.size()), fonts.sub,

@@ -77,8 +77,9 @@ public:
     bool on_mouse_down(float x, float y, AppConfig& config, ProfileStore& profiles, const SettingsCallbacks& cb);
     bool on_mouse_dblclick(float x, float y, const ProfileStore& profiles, const SettingsCallbacks& cb);
     bool on_mouse_wheel(int delta);
-    bool on_keydown(UINT vk, bool ctrl, bool shift, AppConfig& config, ProfileStore& profiles, const SettingsCallbacks& cb);
+    bool on_keydown(UINT vk, bool ctrl, bool shift, bool alt, AppConfig& config, ProfileStore& profiles, const SettingsCallbacks& cb);
     bool on_char(wchar_t ch, AppConfig& config, ProfileStore& profiles, const SettingsCallbacks& cb);
+    [[nodiscard]] bool is_recording_hotkey() const noexcept { return !recording_hotkey_key_.empty(); }
 
 private:
     enum class HitKind : uint8_t {
@@ -112,6 +113,11 @@ private:
         SessionOverwrite,
         SessionToggleDefault,
         SessionDelete,
+        HotkeyRecord,
+        HotkeyConflictSwap,
+        HotkeyConflictUnbindOther,
+        HotkeyConflictCancel,
+        HotkeyResetDefaults,
     };
 
     enum class InputId : uint8_t {
@@ -230,7 +236,8 @@ private:
         float x,
         float& y,
         float w,
-        const AppConfig& config);
+        const AppConfig& config,
+        bool caret_on);
 
     // Reusable modern Direct2D controls
     void draw_section_header(
@@ -316,6 +323,21 @@ private:
     std::string num_edit_buf_;
     bool num_replace_on_type_ = false;
     OpenDropdown dropdown_{};
+
+    // Interactive hotkey recorder & smart conflict resolution state
+    struct HotkeyConflict {
+        bool active = false;
+        std::string target_key;
+        std::string target_label;
+        std::string conflict_key;
+        std::string conflict_label;
+        std::string new_chord;
+        std::string old_chord;
+    };
+    std::string recording_hotkey_key_;
+    std::string hotkey_status_msg_;
+    bool hotkey_status_is_warn_ = false;
+    HotkeyConflict hotkey_conflict_{};
 
     std::vector<HitRegion> hits_;
 };

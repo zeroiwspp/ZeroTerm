@@ -1,4 +1,5 @@
 #include "ui/settings_view.hpp"
+#include "ui/input.hpp"
 #include "core/utf8.hpp"
 #include "crypto/cng.hpp"
 #include "pty/conpty_session.hpp"
@@ -26,6 +27,19 @@ D2D1_COLOR_F to_d2d(Color c, float alpha = 1.0f) noexcept {
 
 bool pt_in_rect(float x, float y, D2D1_RECT_F r) noexcept {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+void draw_centered_text(
+    ID2D1RenderTarget* rt,
+    std::wstring_view text,
+    IDWriteTextFormat* fmt,
+    D2D1_RECT_F rc,
+    ID2D1SolidColorBrush* brush) {
+    if (!fmt || text.empty()) return;
+    const auto prev = fmt->GetTextAlignment();
+    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    rt->DrawTextW(text.data(), static_cast<UINT32>(text.size()), fmt, rc, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    fmt->SetTextAlignment(prev);
 }
 
 std::string to_lower_ascii(std::string_view sv) {
@@ -191,6 +205,37 @@ constexpr int kStepBgOpacityDec = 22, kStepBgOpacityInc = 23;
 constexpr int kStepBgBrightnessDec = 24, kStepBgBrightnessInc = 25;
 constexpr int kStepBgBlurDec = 26, kStepBgBlurInc = 27;
 
+struct HotkeyRowDef {
+    const char* key;
+    const wchar_t* desc_w;
+    const char* short_name;
+};
+
+constexpr HotkeyRowDef kHotkeyRows[] = {
+    {"new_profile_dialog", L"Open Profiles & Connections",       "Open Profiles & Connections"},
+    {"open_settings",      L"Open Settings Tab",                 "Open Settings Tab"},
+    {"duplicate_tab",      L"Duplicate Active Session (New Tab)","Duplicate Active Session"},
+    {"split_right",        L"Split Pane Right (Clone Session)",  "Split Pane Right"},
+    {"split_down",         L"Split Pane Down (Clone Session)",   "Split Pane Down"},
+    {"new_window",         L"Open New Window",                   "Open New Window"},
+    {"copy",               L"Copy selection to clipboard",       "Copy selection"},
+    {"paste",              L"Paste from clipboard",              "Paste from clipboard"},
+    {"close_tab",          L"Close active pane / tab",           "Close active pane / tab"},
+    {"next_tab",           L"Switch to next tab",                "Switch to next tab"},
+    {"prev_tab",           L"Switch to previous tab",            "Switch to previous tab"},
+    {"reload_config",      L"Reload config.toml",                "Reload config.toml"},
+    {"font_increase",      L"Increase font size",                "Increase font size"},
+    {"font_decrease",      L"Decrease font size",                "Decrease font size"},
+    {"font_reset",         L"Reset font size",                   "Reset font size"},
+};
+
+std::string hotkey_short_label(std::string_view key) {
+    for (const auto& r : kHotkeyRows) {
+        if (key == r.key) return r.short_name;
+    }
+    return std::string(key);
+}
+
 } // namespace
 
 SettingsView::~SettingsView() {
@@ -204,6 +249,9 @@ void SettingsView::set_category(SettingsCategory cat) noexcept {
         focused_input_ = InputId::None;
         dropdown_.open = false;
         toast_msg_.clear();
+        recording_hotkey_key_.clear();
+        hotkey_conflict_ = {};
+        hotkey_status_msg_.clear();
         if (cat != SettingsCategory::Profiles) {
             editing_profile_ = false;
         }
@@ -541,8 +589,8 @@ void SettingsView::draw_stepper_row(
     }
 
     brush->SetColor(to_d2d(cfg.colors.foreground));
-    rt->DrawTextW(L"−", 1, fonts.body_bold, D2D1::RectF(dec_rc.left + 12.0f, dec_rc.top, dec_rc.right, dec_rc.bottom), brush);
-    rt->DrawTextW(L"+", 1, fonts.body_bold, D2D1::RectF(inc_rc.left + 12.0f, inc_rc.top, inc_rc.right, inc_rc.bottom), brush);
+    draw_centered_text(rt, L"−", fonts.body_bold, dec_rc, brush);
+    draw_centered_text(rt, L"+", fonts.body_bold, inc_rc, brush);
 
     std::wstring display;
     if (focused) {
@@ -551,9 +599,7 @@ void SettingsView::draw_stepper_row(
     } else {
         display.assign(value);
     }
-    rt->DrawTextW(display.c_str(), static_cast<UINT32>(display.size()), fonts.mono,
-                  D2D1::RectF(mid_rc.left + 10.0f, box.top, mid_rc.right - 4.0f, box.bottom),
-                  brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    draw_centered_text(rt, display, fonts.mono, D2D1::RectF(mid_rc.left + 2.0f, box.top, mid_rc.right - 2.0f, box.bottom), brush);
 
     hits_.push_back({mid_rc, HitKind::FocusInput, static_cast<int>(input_id), {}});
     hits_.push_back({dec_rc, HitKind::StepNumber, step_id_dec, {}});
@@ -615,11 +661,10 @@ void SettingsView::draw_button(
         brush->SetColor(to_d2d(cfg.colors.foreground));
     }
 
-    rt->DrawTextW(
-        label.data(), static_cast<UINT32>(label.size()),
-        primary ? fonts.body_bold : fonts.body,
-        D2D1::RectF(rc.left + 12.0f, rc.top, rc.right - 8.0f, rc.bottom),
-        brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    draw_centered_text(
+        rt, label, primary ? fonts.body_bold : fonts.body,
+        D2D1::RectF(rc.left + 4.0f, rc.top, rc.right - 4.0f, rc.bottom),
+        brush);
 
     hits_.push_back({rc, kind, param, std::move(str_param)});
 }
@@ -657,14 +702,13 @@ void SettingsView::draw_profiles_page(
             brush->SetColor(hov ? to_d2d(config.colors.accent, 0.75f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f));
             rt->DrawRoundedRectangle(D2D1::RoundedRect(rc, 8.0f, 8.0f), brush, 1.0f);
 
-            // Monospace icon badge (PS> / CMD)
+            // Monospace icon badge (PS> / >_)
             const D2D1_RECT_F brc = D2D1::RectF(rc.left + 12.0f, rc.top + 14.0f, rc.left + 52.0f, rc.bottom - 14.0f);
             brush->SetColor(to_d2d(badge_col, 0.18f));
             rt->FillRoundedRectangle(D2D1::RoundedRect(brc, 6.0f, 6.0f), brush);
             brush->SetColor(to_d2d(badge_col));
             rt->DrawRoundedRectangle(D2D1::RoundedRect(brc, 6.0f, 6.0f), brush, 1.0f);
-            rt->DrawTextW(badge, static_cast<UINT32>(std::wcslen(badge)), fonts.mono,
-                          D2D1::RectF(brc.left + 8.0f, brc.top, brc.right - 2.0f, brc.bottom), brush);
+            draw_centered_text(rt, badge, fonts.mono, brc, brush);
 
             const std::wstring wt = utf8_to_wide(title);
             const std::wstring ws = utf8_to_wide(sub);
@@ -686,7 +730,7 @@ void SettingsView::draw_profiles_page(
         draw_shell_card(x, L"PS>", kPsInfo.display_name,
                         kPsInfo.is_pwsh7 ? "pwsh.exe (ConPTY)" : "powershell.exe (ConPTY)",
                         {0x58, 0xA6, 0xFF, 0xFF}, HitKind::LaunchPowerShell);
-        draw_shell_card(x + card_w + gap, L">_ ", "Command Prompt", "cmd.exe (ConPTY)",
+        draw_shell_card(x + card_w + gap, L">_", "Command Prompt", "cmd.exe (ConPTY)",
                         {0xB1, 0xBA, 0xC4, 0xFF}, HitKind::LaunchCmd);
         y += card_h + 22.0f;
     }
@@ -1172,47 +1216,118 @@ void SettingsView::draw_hotkeys_page(
     float x,
     float& y,
     float w,
-    const AppConfig& config) {
+    const AppConfig& config,
+    bool caret_on) {
     draw_section_header(rt, brush, fonts, x, y, w, L"Hotkeys", config);
 
-    static constexpr std::pair<const char*, const wchar_t*> kLabels[] = {
-        {"new_profile_dialog", L"Open Profiles & Connections"},
-        {"open_settings",      L"Open Settings Tab"},
-        {"duplicate_tab",      L"Duplicate Active Session (New Tab)"},
-        {"split_right",        L"Split Pane Right (Clone Session)"},
-        {"split_down",         L"Split Pane Down (Clone Session)"},
-        {"new_window",         L"Open New Window"},
-        {"copy",               L"Copy selection to clipboard"},
-        {"paste",              L"Paste from clipboard"},
-        {"close_tab",          L"Close active pane / tab"},
-        {"next_tab",           L"Switch to next tab"},
-        {"prev_tab",           L"Switch to previous tab"},
-        {"reload_config",      L"Reload config.toml"},
-        {"font_increase",      L"Increase font size"},
-        {"font_decrease",      L"Decrease font size"},
-        {"font_reset",         L"Reset font size"},
-    };
+    // Subtle hint subtitle right beneath heading
+    brush->SetColor(to_d2d(config.colors.tab_inactive_fg));
+    const wchar_t* hint = L"Click any shortcut box to record a new keybind  ·  Esc cancels  ·  Backspace unbinds";
+    rt->DrawTextW(hint, static_cast<UINT32>(std::wcslen(hint)), fonts.sub,
+                  D2D1::RectF(x, y - 10.0f, x + w, y + 12.0f), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    y += 18.0f;
 
-    for (const auto& [key, desc] : kLabels) {
-        std::string chord = "—";
-        if (auto it = config.keybinds.find(key); it != config.keybinds.end()) {
+    // Inline conflict resolution banner when chosen shortcut is already occupied
+    if (hotkey_conflict_.active) {
+        const float ch = 78.0f;
+        const D2D1_RECT_F card = D2D1::RectF(x, y, x + w, y + ch);
+        brush->SetColor(D2D1::ColorF(0.95f, 0.45f, 0.25f, 0.14f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(card, 7.0f, 7.0f), brush);
+        brush->SetColor(D2D1::ColorF(0.98f, 0.62f, 0.30f, 0.65f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 7.0f, 7.0f), brush, 1.2f);
+
+        const std::wstring cmsg =
+            utf8_to_wide(hotkey_conflict_.new_chord + " is already assigned to \"" +
+                         hotkey_conflict_.conflict_label + "\".");
+        brush->SetColor(D2D1::ColorF(1.0f, 0.78f, 0.52f, 1.0f));
+        rt->DrawTextW(cmsg.c_str(), static_cast<UINT32>(cmsg.size()), fonts.body_bold,
+                      D2D1::RectF(card.left + 14.0f, card.top + 8.0f, card.right - 14.0f, card.top + 32.0f),
+                      brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        const float by0 = card.top + 38.0f;
+        const float by1 = by0 + 28.0f;
+        float bx = card.left + 14.0f;
+        if (!hotkey_conflict_.old_chord.empty()) {
+            draw_button(rt, brush, fonts, D2D1::RectF(bx, by0, bx + 132.0f, by1),
+                        L"Swap Keybinds", true, false, HitKind::HotkeyConflictSwap, 0, {}, config);
+            bx += 140.0f;
+            draw_button(rt, brush, fonts, D2D1::RectF(bx, by0, bx + 190.0f, by1),
+                        L"Reassign & Unbind Other", false, false, HitKind::HotkeyConflictUnbindOther, 0, {}, config);
+            bx += 198.0f;
+        } else {
+            draw_button(rt, brush, fonts, D2D1::RectF(bx, by0, bx + 190.0f, by1),
+                        L"Reassign & Unbind Other", true, false, HitKind::HotkeyConflictUnbindOther, 0, {}, config);
+            bx += 198.0f;
+        }
+        draw_button(rt, brush, fonts, D2D1::RectF(bx, by0, bx + 80.0f, by1),
+                    L"Cancel", false, false, HitKind::HotkeyConflictCancel, 0, {}, config);
+        y += ch + 12.0f;
+    } else if (!hotkey_status_msg_.empty()) {
+        const D2D1_RECT_F tr = D2D1::RectF(x, y, x + w, y + 30.0f);
+        if (hotkey_status_is_warn_) {
+            brush->SetColor(D2D1::ColorF(0.95f, 0.45f, 0.25f, 0.14f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(tr, 6.0f, 6.0f), brush);
+            brush->SetColor(D2D1::ColorF(1.0f, 0.72f, 0.44f, 1.0f));
+        } else {
+            brush->SetColor(to_d2d(config.colors.accent, 0.14f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(tr, 6.0f, 6.0f), brush);
+            brush->SetColor(to_d2d(config.colors.accent));
+        }
+        const std::wstring wt = utf8_to_wide(hotkey_status_msg_);
+        rt->DrawTextW(wt.c_str(), static_cast<UINT32>(wt.size()), fonts.sub,
+                      D2D1::RectF(tr.left + 12.0f, tr.top, tr.right - 12.0f, tr.bottom),
+                      brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        y += 38.0f;
+    }
+
+    for (const auto& row : kHotkeyRows) {
+        std::string chord;
+        if (auto it = config.keybinds.find(row.key); it != config.keybinds.end()) {
             chord = it->second;
         }
 
         const float row_h = 40.0f;
-        brush->SetColor(to_d2d(config.colors.foreground));
-        rt->DrawTextW(desc, static_cast<UINT32>(std::wcslen(desc)), fonts.body,
-                      D2D1::RectF(x, y, x + w - 160.0f, y + row_h), brush);
+        const bool is_recording = (recording_hotkey_key_ == row.key);
+        const bool is_conflict_row = (hotkey_conflict_.active && hotkey_conflict_.conflict_key == row.key);
 
-        const D2D1_RECT_F badge = D2D1::RectF(x + w - 145.0f, y + 6.0f, x + w, y + row_h - 6.0f);
-        brush->SetColor(D2D1::ColorF(0.04f, 0.05f, 0.07f, 0.95f));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(badge, 5.0f, 5.0f), brush);
-        brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(badge, 5.0f, 5.0f), brush, 1.0f);
-        brush->SetColor(to_d2d(config.colors.accent));
-        const std::wstring wc = utf8_to_wide(chord);
-        rt->DrawTextW(wc.c_str(), static_cast<UINT32>(wc.size()), fonts.mono,
-                      D2D1::RectF(badge.left + 10.0f, badge.top, badge.right - 8.0f, badge.bottom), brush);
+        brush->SetColor(is_conflict_row
+            ? D2D1::ColorF(1.0f, 0.75f, 0.48f, 1.0f)
+            : to_d2d(config.colors.foreground));
+        rt->DrawTextW(row.desc_w, static_cast<UINT32>(std::wcslen(row.desc_w)), fonts.body,
+                      D2D1::RectF(x, y, x + w - 182.0f, y + row_h), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        const D2D1_RECT_F badge = D2D1::RectF(x + w - 172.0f, y + 5.0f, x + w, y + row_h - 5.0f);
+        const bool hov = pt_in_rect(hover_x_, hover_y_, badge);
+
+        if (is_recording) {
+            brush->SetColor(to_d2d(config.colors.accent, 0.16f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(badge, 5.0f, 5.0f), brush);
+            brush->SetColor(to_d2d(config.colors.accent));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(badge, 5.0f, 5.0f), brush, 1.6f);
+            brush->SetColor(to_d2d(config.colors.foreground));
+            const wchar_t* rec = caret_on ? L"Press keys...|" : L"Press keys...";
+            draw_centered_text(rt, rec, fonts.mono, D2D1::RectF(badge.left + 4.0f, badge.top, badge.right - 4.0f, badge.bottom), brush);
+        } else {
+            brush->SetColor(hov ? D2D1::ColorF(0.08f, 0.10f, 0.14f, 0.98f)
+                                : D2D1::ColorF(0.04f, 0.05f, 0.07f, 0.95f));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(badge, 5.0f, 5.0f), brush);
+            if (is_conflict_row) {
+                brush->SetColor(D2D1::ColorF(0.98f, 0.62f, 0.30f, 0.85f));
+            } else if (hov) {
+                brush->SetColor(to_d2d(config.colors.accent, 0.78f));
+            } else {
+                brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f));
+            }
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(badge, 5.0f, 5.0f), brush, (hov || is_conflict_row) ? 1.3f : 1.0f);
+
+            const std::wstring wc = chord.empty() ? L"Unbound" : utf8_to_wide(chord);
+            brush->SetColor(chord.empty()
+                ? to_d2d(config.colors.tab_inactive_fg, 0.7f)
+                : (is_conflict_row ? D2D1::ColorF(1.0f, 0.75f, 0.48f, 1.0f) : to_d2d(config.colors.accent)));
+            draw_centered_text(rt, wc, fonts.mono, D2D1::RectF(badge.left + 4.0f, badge.top, badge.right - 4.0f, badge.bottom), brush);
+        }
+
+        hits_.push_back({badge, HitKind::HotkeyRecord, 0, row.key});
 
         brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f));
         rt->FillRectangle(D2D1::RectF(x, y + row_h - 1.0f, x + w, y + row_h), brush);
@@ -1220,8 +1335,10 @@ void SettingsView::draw_hotkeys_page(
     }
 
     y += 14.0f;
-    draw_button(rt, brush, fonts, D2D1::RectF(x, y, x + 210.0f, y + 34.0f),
+    draw_button(rt, brush, fonts, D2D1::RectF(x, y, x + 204.0f, y + 34.0f),
                 L"Customize in config.toml", false, false, HitKind::OpenConfigFile, 0, {}, config);
+    draw_button(rt, brush, fonts, D2D1::RectF(x + 214.0f, y, x + 394.0f, y + 34.0f),
+                L"Reset All to Defaults", false, false, HitKind::HotkeyResetDefaults, 0, {}, config);
     y += 48.0f;
 }
 
@@ -1419,7 +1536,7 @@ void SettingsView::render(
         draw_ssh_page(rt, brush, fonts, start_x, y, col_w, config, caret_on);
         break;
     case SettingsCategory::Hotkeys:
-        draw_hotkeys_page(rt, brush, fonts, start_x, y, col_w, config);
+        draw_hotkeys_page(rt, brush, fonts, start_x, y, col_w, config, caret_on);
         break;
     }
 
@@ -1699,6 +1816,9 @@ bool SettingsView::on_mouse_down(
         if (it->kind != HitKind::FocusInput) {
             focused_input_ = InputId::None;
         }
+        if (it->kind != HitKind::HotkeyRecord) {
+            recording_hotkey_key_.clear();
+        }
 
         switch (it->kind) {
         case HitKind::Category:
@@ -1927,12 +2047,62 @@ bool SettingsView::on_mouse_down(
                 toast_msg_ = "Saved session removed.";
             }
             return true;
+
+        case HitKind::HotkeyRecord:
+            hotkey_conflict_ = {};
+            hotkey_status_msg_.clear();
+            hotkey_status_is_warn_ = false;
+            if (recording_hotkey_key_ == it->str_param) {
+                recording_hotkey_key_.clear();
+            } else {
+                recording_hotkey_key_ = it->str_param;
+            }
+            return true;
+
+        case HitKind::HotkeyConflictSwap:
+            if (hotkey_conflict_.active) {
+                config.keybinds[hotkey_conflict_.target_key] = hotkey_conflict_.new_chord;
+                config.keybinds[hotkey_conflict_.conflict_key] = hotkey_conflict_.old_chord;
+                hotkey_status_msg_ = "Swapped: " + hotkey_conflict_.target_label + " (" + hotkey_conflict_.new_chord +
+                                     ") <-> " + hotkey_conflict_.conflict_label + " (" + hotkey_conflict_.old_chord + ").";
+                hotkey_status_is_warn_ = false;
+                hotkey_conflict_ = {};
+                if (cb.on_config_changed) cb.on_config_changed();
+            }
+            return true;
+
+        case HitKind::HotkeyConflictUnbindOther:
+            if (hotkey_conflict_.active) {
+                config.keybinds[hotkey_conflict_.target_key] = hotkey_conflict_.new_chord;
+                config.keybinds[hotkey_conflict_.conflict_key].clear();
+                hotkey_status_msg_ = "Assigned " + hotkey_conflict_.new_chord + " to \"" +
+                                     hotkey_conflict_.target_label + "\" (unbound \"" + hotkey_conflict_.conflict_label + "\").";
+                hotkey_status_is_warn_ = false;
+                hotkey_conflict_ = {};
+                if (cb.on_config_changed) cb.on_config_changed();
+            }
+            return true;
+
+        case HitKind::HotkeyConflictCancel:
+            hotkey_conflict_ = {};
+            hotkey_status_msg_.clear();
+            return true;
+
+        case HitKind::HotkeyResetDefaults:
+            config.keybinds = AppConfig{}.keybinds;
+            recording_hotkey_key_.clear();
+            hotkey_conflict_ = {};
+            hotkey_status_msg_ = "Reset all hotkeys to defaults.";
+            hotkey_status_is_warn_ = false;
+            if (cb.on_config_changed) cb.on_config_changed();
+            return true;
         }
     }
 
     if (is_numeric_input(focused_input_)) {
         commit_numeric_edit(config, cb);
     }
+    recording_hotkey_key_.clear();
     dropdown_.open = false;
     focused_input_ = InputId::None;
     return true;
@@ -1989,10 +2159,103 @@ bool SettingsView::on_keydown(
     UINT vk,
     bool ctrl,
     bool shift,
+    bool alt,
     AppConfig& config,
     ProfileStore& profiles,
     const SettingsCallbacks& cb) {
+    // 1. Live hotkey recording mode (intercepts all chords + runs smart conflict check)
+    if (!recording_hotkey_key_.empty()) {
+        if (is_modifier_vk(vk)) {
+            return true; // Wait for non-modifier key
+        }
+        if (vk == VK_ESCAPE && !ctrl && !shift && !alt) {
+            recording_hotkey_key_.clear();
+            hotkey_status_msg_.clear();
+            hotkey_status_is_warn_ = false;
+            return true;
+        }
+        if ((vk == VK_BACK || vk == VK_DELETE) && !ctrl && !shift && !alt) {
+            const std::string target = recording_hotkey_key_;
+            config.keybinds[target].clear();
+            recording_hotkey_key_.clear();
+            hotkey_conflict_ = {};
+            hotkey_status_msg_ = "Unbound \"" + hotkey_short_label(target) + "\".";
+            hotkey_status_is_warn_ = false;
+            if (cb.on_config_changed) cb.on_config_changed();
+            return true;
+        }
+
+        const bool is_fn_key = (vk >= VK_F1 && vk <= VK_F12);
+        if (!ctrl && !alt && !is_fn_key) {
+            hotkey_status_msg_ = "Include Ctrl or Alt (or use F1-F12) so normal terminal typing isn't intercepted.";
+            hotkey_status_is_warn_ = true;
+            return true;
+        }
+
+        const std::string chord = format_keybind_chord(vk, ctrl, shift, alt);
+        if (chord.empty()) {
+            hotkey_status_msg_ = "Unsupported key for shortcut. Try another combination.";
+            hotkey_status_is_warn_ = true;
+            return true;
+        }
+
+        const ParsedChord parsed = parse_keybind_chord(chord);
+
+        // Guard against built-in / OS reserved chords
+        if (parsed.alt && !parsed.ctrl && !parsed.shift &&
+            (parsed.vk == VK_LEFT || parsed.vk == VK_RIGHT || parsed.vk == VK_UP || parsed.vk == VK_DOWN)) {
+            hotkey_status_msg_ = chord + " is reserved for built-in split-pane navigation (Alt+Arrows).";
+            hotkey_status_is_warn_ = true;
+            return true;
+        }
+        if (parsed.shift && !parsed.ctrl && !parsed.alt && (parsed.vk == VK_PRIOR || parsed.vk == VK_NEXT)) {
+            hotkey_status_msg_ = chord + " is reserved for built-in scrollback page jump.";
+            hotkey_status_is_warn_ = true;
+            return true;
+        }
+        if (parsed.alt && !parsed.ctrl && !parsed.shift && parsed.vk == VK_F4) {
+            hotkey_status_msg_ = "Alt+F4 is reserved by Windows to close the window.";
+            hotkey_status_is_warn_ = true;
+            return true;
+        }
+
+        // Smart conflict check: compare normalized ParsedChord against all other keybinds
+        for (const auto& row : kHotkeyRows) {
+            if (recording_hotkey_key_ == row.key) continue;
+            auto it = config.keybinds.find(row.key);
+            if (it == config.keybinds.end() || it->second.empty()) continue;
+            if (parse_keybind_chord(it->second) == parsed) {
+                hotkey_conflict_.active = true;
+                hotkey_conflict_.target_key = recording_hotkey_key_;
+                hotkey_conflict_.target_label = hotkey_short_label(recording_hotkey_key_);
+                hotkey_conflict_.conflict_key = row.key;
+                hotkey_conflict_.conflict_label = row.short_name;
+                hotkey_conflict_.new_chord = chord;
+                auto old_it = config.keybinds.find(recording_hotkey_key_);
+                hotkey_conflict_.old_chord = (old_it != config.keybinds.end()) ? old_it->second : "";
+                recording_hotkey_key_.clear();
+                hotkey_status_msg_.clear();
+                hotkey_status_is_warn_ = false;
+                return true;
+            }
+        }
+
+        // No conflict -> apply & persist immediately
+        const std::string target = recording_hotkey_key_;
+        config.keybinds[target] = chord;
+        recording_hotkey_key_.clear();
+        hotkey_conflict_ = {};
+        hotkey_status_msg_ = "Updated \"" + hotkey_short_label(target) + "\" to " + chord + ".";
+        hotkey_status_is_warn_ = false;
+        if (cb.on_config_changed) cb.on_config_changed();
+        return true;
+    }
+
     if (vk == VK_ESCAPE) {
+        if (hotkey_conflict_.active) {
+            hotkey_conflict_ = {};
+            return true;
+        }
         if (dropdown_.open) {
             dropdown_.open = false;
             return true;

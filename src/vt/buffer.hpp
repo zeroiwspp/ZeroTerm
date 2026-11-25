@@ -49,6 +49,7 @@ struct TerminalModes {
     bool bracketed_paste = false;     // ?2004
     bool focus_reporting = false;     // ?1004
     bool mouse_sgr = false;           // ?1006
+    bool alt_scroll_mode = true;      // ?1007 (Alternate Scroll: mouse wheel -> Up/Down in alt screen)
     bool insert_mode = false;         // IRM (4)
     bool newline_mode = false;        // LNM (20)
     MouseTracking mouse_tracking = MouseTracking::None;

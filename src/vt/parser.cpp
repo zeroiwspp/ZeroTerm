@@ -639,6 +639,7 @@ void VtParser::handle_dec_private_mode(bool set) {
             break;
         case 1004: m.focus_reporting = set; break;
         case 1006: m.mouse_sgr = set; break;
+        case 1007: m.alt_scroll_mode = set; break;
         case 2004: m.bracketed_paste = set; break;
         default:
             break;

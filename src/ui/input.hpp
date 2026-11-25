@@ -30,6 +30,27 @@ enum class Action : uint8_t {
     FontReset,
 };
 
+struct ParsedChord {
+    bool ctrl = false;
+    bool shift = false;
+    bool alt = false;
+    UINT vk = 0;
+
+    bool operator==(const ParsedChord& o) const noexcept {
+        return ctrl == o.ctrl && shift == o.shift && alt == o.alt && vk == o.vk;
+    }
+};
+
+// Parse a config keybind string (e.g. "Ctrl+Shift+C", "Alt+F4") into a normalized chord.
+[[nodiscard]] ParsedChord parse_keybind_chord(std::string_view spec) noexcept;
+
+// Format a Win32 key press into a canonical config chord string (e.g. "Ctrl+Shift+C").
+// Returns empty string for modifier-only or unsupported keys.
+[[nodiscard]] std::string format_keybind_chord(UINT vk, bool ctrl, bool shift, bool alt);
+
+// True if vk is a pure modifier/lock key (Ctrl, Shift, Alt, Win, CapsLock, etc.).
+[[nodiscard]] bool is_modifier_vk(UINT vk) noexcept;
+
 // Match a Win32 key press against configured [keybinds] in AppConfig.
 [[nodiscard]] Action match_keybind(
     const AppConfig& config,

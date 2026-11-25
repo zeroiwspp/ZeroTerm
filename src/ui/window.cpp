@@ -1900,6 +1900,15 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         const bool shift = key_down(VK_SHIFT);
         const bool alt = key_down(VK_MENU);
 
+        // When recording a new keybind in Settings -> Hotkeys, intercept ALL chords BEFORE global hotkeys!
+        if (Tab* t = active_tab(); t && t->is_settings && t->settings_view && t->settings_view->is_recording_hotkey()) {
+            if (t->settings_view->on_keydown(vk, ctrl, shift, alt, config_, profiles_, make_settings_callbacks())) {
+                cursor_blink_on_ = true;
+                request_repaint();
+            }
+            return 0;
+        }
+
         const Action act = match_keybind(config_, vk, ctrl, shift, alt);
         if (act != Action::None) {
             perform_action(static_cast<int>(act));
@@ -1915,7 +1924,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         if (Tab* t = active_tab(); t && t->is_settings && t->settings_view) {
-            if (t->settings_view->on_keydown(vk, ctrl, shift, config_, profiles_, make_settings_callbacks())) {
+            if (t->settings_view->on_keydown(vk, ctrl, shift, alt, config_, profiles_, make_settings_callbacks())) {
                 cursor_blink_on_ = true;
                 request_repaint();
                 return 0;
@@ -1960,6 +1969,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SYSCHAR: {
         const wchar_t ch = static_cast<wchar_t>(wp);
         if (Tab* t = active_tab(); t && t->is_settings && t->settings_view) {
+            if (t->settings_view->is_recording_hotkey()) return 0;
             if (t->settings_view->on_char(ch, config_, profiles_, make_settings_callbacks())) {
                 cursor_blink_on_ = true;
                 request_repaint();
@@ -2835,15 +2845,37 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
 
         for (const auto& lf : leaves) {
             if (!lf.rect.contains(dx, dy)) continue;
-            if (lf.pane->buffer.modes().mouse_tracking != MouseTracking::None) {
+            const auto& modes = lf.pane->buffer.modes();
+            const int lines = std::max(1, (std::abs(delta) * 3 + WHEEL_DELTA / 2) / WHEEL_DELTA);
+            const int dir = (delta > 0) ? 1 : -1;
+
+            if (modes.mouse_tracking != MouseTracking::None) {
                 int row = 0, col = 0;
                 if (renderer_.dip_to_cell_in_rect(config_, lf.rect, show_hdr, dx, dy, row, col)) {
-                    lf.pane->send(encode_mouse_event(
-                        delta > 0 ? 64 : 65, true, col, row,
-                        key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU), lf.pane->buffer.modes()));
+                    const int ticks = std::max(1, std::abs(delta) / WHEEL_DELTA);
+                    const std::string ev = encode_mouse_event(
+                        dir > 0 ? 64 : 65, true, col, row,
+                        key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU), modes);
+                    if (!ev.empty()) {
+                        std::string batch;
+                        batch.reserve(ev.size() * static_cast<size_t>(ticks));
+                        for (int t_i = 0; t_i < ticks; ++t_i) batch += ev;
+                        lf.pane->send(batch);
+                    }
                 }
-            } else if (!lf.pane->buffer.modes().alt_screen) {
-                lf.pane->buffer.scroll_viewport((delta / WHEEL_DELTA) * 3);
+            } else if (modes.alt_screen) {
+                // Alternate Scroll Mode (?1007): translate wheel into Up/Down arrow keys
+                // so vim, nano, less, man, git diff, etc. scroll seamlessly with the mouse wheel!
+                if (modes.alt_scroll_mode && lf.pane->state == SessionState::Connected) {
+                    if (auto seq = translate_keydown(dir > 0 ? VK_UP : VK_DOWN, false, false, false, modes)) {
+                        std::string batch;
+                        batch.reserve(seq->size() * static_cast<size_t>(lines));
+                        for (int k = 0; k < lines; ++k) batch += *seq;
+                        lf.pane->send(batch);
+                    }
+                }
+            } else {
+                lf.pane->buffer.scroll_viewport(dir * lines);
                 request_repaint();
             }
             break;

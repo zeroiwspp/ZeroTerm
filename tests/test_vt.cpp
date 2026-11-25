@@ -164,3 +164,13 @@ ZT_TEST(vt_resize_reflow_preserves_text_on_shrink_and_grow) {
     ZT_ASSERT_EQ(buf.cursor_row(), 1);
     ZT_ASSERT_EQ(buf.cursor_col(), 20);
 }
+
+ZT_TEST(vt_alternate_scroll_mode_1007) {
+    zt::TerminalBuffer buf(80, 24, 100);
+    zt::VtParser parser(buf);
+    ZT_ASSERT(buf.modes().alt_scroll_mode);
+    parser.feed("\x1b[?1007l");
+    ZT_ASSERT(!buf.modes().alt_scroll_mode);
+    parser.feed("\x1b[?1007h");
+    ZT_ASSERT(buf.modes().alt_scroll_mode);
+}

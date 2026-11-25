@@ -10,46 +10,55 @@ namespace zt::ui {
 
 namespace {
 
-struct ParsedChord {
-    bool ctrl = false;
-    bool shift = false;
-    bool alt = false;
-    UINT vk = 0;
-};
+UINT normalize_chord_vk(UINT vk) noexcept {
+    if (vk == VK_ADD) return VK_OEM_PLUS;
+    if (vk == VK_SUBTRACT) return VK_OEM_MINUS;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return static_cast<UINT>('0' + (vk - VK_NUMPAD0));
+    return vk;
+}
 
-ParsedChord parse_chord(std::string_view spec) noexcept {
-    ParsedChord out{};
-    size_t pos = 0;
-    while (pos < spec.size()) {
-        size_t plus = spec.find('+', pos);
-        // Special-case "Ctrl++" where '+' itself is the key
-        if (plus == pos) {
-            out.vk = VK_OEM_PLUS;
-            break;
-        }
-        if (plus == std::string_view::npos) plus = spec.size();
-        std::string tok(spec.substr(pos, plus - pos));
-        std::transform(tok.begin(), tok.end(), tok.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
-        pos = plus + 1;
-
-        if (tok == "ctrl" || tok == "control") out.ctrl = true;
-        else if (tok == "shift") out.shift = true;
-        else if (tok == "alt") out.alt = true;
-        else if (tok == "tab") out.vk = VK_TAB;
-        else if (tok == "enter" || tok == "return") out.vk = VK_RETURN;
-        else if (tok == "esc" || tok == "escape") out.vk = VK_ESCAPE;
-        else if (tok == "=" || tok == "plus") out.vk = VK_OEM_PLUS;
-        else if (tok == "-" || tok == "minus") out.vk = VK_OEM_MINUS;
-        else if (tok == "," || tok == "comma") out.vk = VK_OEM_COMMA;
-        else if (tok.size() == 1) {
-            const char c = tok[0];
-            if (c >= 'a' && c <= 'z') out.vk = static_cast<UINT>('A' + (c - 'a'));
-            else if (c >= '0' && c <= '9') out.vk = static_cast<UINT>(c);
-        }
+const char* vk_to_key_name(UINT vk) noexcept {
+    switch (vk) {
+    case VK_TAB:        return "Tab";
+    case VK_RETURN:     return "Enter";
+    case VK_ESCAPE:     return "Esc";
+    case VK_SPACE:      return "Space";
+    case VK_BACK:       return "Backspace";
+    case VK_DELETE:     return "Delete";
+    case VK_INSERT:     return "Insert";
+    case VK_HOME:       return "Home";
+    case VK_END:        return "End";
+    case VK_PRIOR:      return "PageUp";
+    case VK_NEXT:       return "PageDown";
+    case VK_LEFT:       return "Left";
+    case VK_RIGHT:      return "Right";
+    case VK_UP:         return "Up";
+    case VK_DOWN:       return "Down";
+    case VK_OEM_PLUS:   return "=";
+    case VK_OEM_MINUS:  return "-";
+    case VK_OEM_COMMA:  return ",";
+    case VK_OEM_PERIOD: return ".";
+    case VK_OEM_2:      return "/";
+    case VK_OEM_1:      return ";";
+    case VK_OEM_7:      return "'";
+    case VK_OEM_4:      return "[";
+    case VK_OEM_6:      return "]";
+    case VK_OEM_5:      return "\\";
+    case VK_OEM_3:      return "`";
+    case VK_F1:         return "F1";
+    case VK_F2:         return "F2";
+    case VK_F3:         return "F3";
+    case VK_F4:         return "F4";
+    case VK_F5:         return "F5";
+    case VK_F6:         return "F6";
+    case VK_F7:         return "F7";
+    case VK_F8:         return "F8";
+    case VK_F9:         return "F9";
+    case VK_F10:        return "F10";
+    case VK_F11:        return "F11";
+    case VK_F12:        return "F12";
+    default:            return nullptr;
     }
-    return out;
 }
 
 int xterm_mod_code(bool shift, bool alt, bool ctrl) noexcept {
@@ -82,6 +91,116 @@ std::string csi_tilde(int code, bool shift, bool alt, bool ctrl) {
 
 } // namespace
 
+bool is_modifier_vk(UINT vk) noexcept {
+    switch (vk) {
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU:
+    case VK_LWIN:
+    case VK_RWIN:
+    case VK_CAPITAL:
+    case VK_NUMLOCK:
+    case VK_SCROLL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+ParsedChord parse_keybind_chord(std::string_view spec) noexcept {
+    ParsedChord out{};
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        size_t plus = spec.find('+', pos);
+        // Special-case "Ctrl++" where '+' itself is the key
+        if (plus == pos) {
+            out.vk = VK_OEM_PLUS;
+            break;
+        }
+        if (plus == std::string_view::npos) plus = spec.size();
+        std::string tok(spec.substr(pos, plus - pos));
+        std::transform(tok.begin(), tok.end(), tok.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        pos = plus + 1;
+
+        if (tok == "ctrl" || tok == "control") out.ctrl = true;
+        else if (tok == "shift") out.shift = true;
+        else if (tok == "alt") out.alt = true;
+        else if (tok == "tab") out.vk = VK_TAB;
+        else if (tok == "enter" || tok == "return") out.vk = VK_RETURN;
+        else if (tok == "esc" || tok == "escape") out.vk = VK_ESCAPE;
+        else if (tok == "space") out.vk = VK_SPACE;
+        else if (tok == "backspace" || tok == "back") out.vk = VK_BACK;
+        else if (tok == "delete" || tok == "del") out.vk = VK_DELETE;
+        else if (tok == "insert" || tok == "ins") out.vk = VK_INSERT;
+        else if (tok == "home") out.vk = VK_HOME;
+        else if (tok == "end") out.vk = VK_END;
+        else if (tok == "pageup" || tok == "pgup") out.vk = VK_PRIOR;
+        else if (tok == "pagedown" || tok == "pgdn") out.vk = VK_NEXT;
+        else if (tok == "left") out.vk = VK_LEFT;
+        else if (tok == "right") out.vk = VK_RIGHT;
+        else if (tok == "up") out.vk = VK_UP;
+        else if (tok == "down") out.vk = VK_DOWN;
+        else if (tok == "=" || tok == "plus") out.vk = VK_OEM_PLUS;
+        else if (tok == "-" || tok == "minus") out.vk = VK_OEM_MINUS;
+        else if (tok == "," || tok == "comma") out.vk = VK_OEM_COMMA;
+        else if (tok == "." || tok == "period") out.vk = VK_OEM_PERIOD;
+        else if (tok == "/" || tok == "slash") out.vk = VK_OEM_2;
+        else if (tok == ";" || tok == "semicolon") out.vk = VK_OEM_1;
+        else if (tok == "'" || tok == "quote") out.vk = VK_OEM_7;
+        else if (tok == "[" || tok == "lbracket") out.vk = VK_OEM_4;
+        else if (tok == "]" || tok == "rbracket") out.vk = VK_OEM_6;
+        else if (tok == "\\" || tok == "backslash") out.vk = VK_OEM_5;
+        else if (tok == "`" || tok == "grave") out.vk = VK_OEM_3;
+        else if (tok.size() >= 2 && tok[0] == 'f') {
+            int fnum = 0;
+            bool digits = true;
+            for (size_t i = 1; i < tok.size(); ++i) {
+                if (tok[i] < '0' || tok[i] > '9') { digits = false; break; }
+                fnum = fnum * 10 + (tok[i] - '0');
+            }
+            if (digits && fnum >= 1 && fnum <= 12) {
+                out.vk = static_cast<UINT>(VK_F1 + (fnum - 1));
+            }
+        } else if (tok.size() == 1) {
+            const char c = tok[0];
+            if (c >= 'a' && c <= 'z') out.vk = static_cast<UINT>('A' + (c - 'a'));
+            else if (c >= '0' && c <= '9') out.vk = static_cast<UINT>(c);
+        }
+    }
+    return out;
+}
+
+std::string format_keybind_chord(UINT vk, bool ctrl, bool shift, bool alt) {
+    if (is_modifier_vk(vk)) return {};
+    const UINT norm = normalize_chord_vk(vk);
+
+    std::string key_part;
+    if (norm >= 'A' && norm <= 'Z') {
+        key_part.push_back(static_cast<char>(norm));
+    } else if (norm >= '0' && norm <= '9') {
+        key_part.push_back(static_cast<char>(norm));
+    } else if (const char* name = vk_to_key_name(norm)) {
+        key_part = name;
+    } else {
+        return {};
+    }
+
+    std::string out;
+    if (ctrl) out += "Ctrl+";
+    if (shift) out += "Shift+";
+    if (alt) out += "Alt+";
+    out += key_part;
+    return out;
+}
+
 Action match_keybind(
     const AppConfig& config,
     UINT vk,
@@ -106,16 +225,12 @@ Action match_keybind(
         {"font_reset", Action::FontReset},
     };
 
-    // Normalize numpad +/-/0 for font shortcuts
-    UINT norm_vk = vk;
-    if (vk == VK_ADD) norm_vk = VK_OEM_PLUS;
-    else if (vk == VK_SUBTRACT) norm_vk = VK_OEM_MINUS;
-    else if (vk == VK_NUMPAD0) norm_vk = '0';
+    const UINT norm_vk = normalize_chord_vk(vk);
 
     for (const auto& [name, act] : kMap) {
         auto it = config.keybinds.find(name);
-        if (it == config.keybinds.end()) continue;
-        const ParsedChord chord = parse_chord(it->second);
+        if (it == config.keybinds.end() || it->second.empty()) continue;
+        const ParsedChord chord = parse_keybind_chord(it->second);
         if (chord.vk != 0 && chord.vk == norm_vk &&
             chord.ctrl == ctrl && chord.shift == shift && chord.alt == alt) {
             return act;

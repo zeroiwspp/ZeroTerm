@@ -961,14 +961,20 @@ void Renderer::draw_pane_header(const AppConfig& config, const PaneRenderItem& i
     target_->DrawLine(D2D1::Point2F(dx - 6, cy), D2D1::Point2F(dx + 6, cy), brush_, 1.1f);
 
     // Close icon [×]
+    const D2D1_RECT_F close_rc = D2D1::RectF(hrc.right - 22.0f, hrc.top + 3, hrc.right - 3.0f, hrc.bottom - 3);
     if (hhit == PaneHeaderHit::ClosePane) {
         brush_->SetColor(D2D1::ColorF(0.95f, 0.35f, 0.35f, 0.28f));
-        target_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(hrc.right - 22.0f, hrc.top + 3, hrc.right - 3.0f, hrc.bottom - 3), 4.0f, 4.0f), brush_);
+        target_->FillRoundedRectangle(D2D1::RoundedRect(close_rc, 4.0f, 4.0f), brush_);
         brush_->SetColor(D2D1::ColorF(1.0f, 0.65f, 0.62f, 1.0f));
     } else {
         brush_->SetColor(to_d2d(config.colors.tab_inactive_fg));
     }
-    target_->DrawTextW(L"×", 1, font_ui_, D2D1::RectF(hrc.right - 17.0f, hrc.top, hrc.right - 2.0f, hrc.bottom), brush_);
+    if (font_ui_) {
+        const auto prev_align = font_ui_->GetTextAlignment();
+        font_ui_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        target_->DrawTextW(L"×", 1, font_ui_, D2D1::RectF(close_rc.left, hrc.top, close_rc.right, hrc.bottom), brush_);
+        font_ui_->SetTextAlignment(prev_align);
+    }
 
     brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.06f));
     target_->FillRectangle(D2D1::RectF(hrc.left, hrc.bottom - 1.0f, hrc.right, hrc.bottom), brush_);
@@ -1164,8 +1170,12 @@ void Renderer::draw_pane(
         target_->FillRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), brush_);
         brush_->SetColor(to_d2d(config.colors.accent));
         target_->DrawRoundedRectangle(D2D1::RoundedRect(rc, 5.0f, 5.0f), brush_, 1.0f);
-        target_->DrawTextW(badge.c_str(), static_cast<UINT32>(badge.size()), font_ui_sub_,
-                           D2D1::RectF(rc.left + 8.0f, rc.top, rc.right - 4.0f, rc.bottom), brush_);
+        if (font_ui_sub_) {
+            const auto prev_align = font_ui_sub_->GetTextAlignment();
+            font_ui_sub_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            target_->DrawTextW(badge.c_str(), static_cast<UINT32>(badge.size()), font_ui_sub_, rc, brush_);
+            font_ui_sub_->SetTextAlignment(prev_align);
+        }
     }
 
     if (sb.visible) {
@@ -1282,9 +1292,14 @@ void Renderer::draw_drag_overlay(const AppConfig& config, const DragOverlay& ove
             brush_->SetColor(to_d2d(config.colors.accent));
             target_->DrawRoundedRectangle(D2D1::RoundedRect(pill, 6.0f, 6.0f), brush_, 1.2f);
             brush_->SetColor(to_d2d(config.colors.foreground));
-            target_->DrawTextW(
-                overlay.drop_hint.c_str(), static_cast<UINT32>(overlay.drop_hint.size()),
-                font_ui_bold_, D2D1::RectF(pill.left + 12.0f, pill.top, pill.right - 8.0f, pill.bottom), brush_);
+            if (font_ui_bold_) {
+                const auto prev_align = font_ui_bold_->GetTextAlignment();
+                font_ui_bold_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                target_->DrawTextW(
+                    overlay.drop_hint.c_str(), static_cast<UINT32>(overlay.drop_hint.size()),
+                    font_ui_bold_, pill, brush_);
+                font_ui_bold_->SetTextAlignment(prev_align);
+            }
         }
     }
 
