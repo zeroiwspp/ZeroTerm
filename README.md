@@ -132,3 +132,9 @@ ZeroTerm/
 │   └── ui/          # Direct2D renderer, split-pane tree, Settings, SFTP drawer, dark dialogs
 └── tests/           # Self-contained zero-dependency unit test suite (23 tests)
 ```
+
+---
+
+## Disclaimer
+
+The layout has been inspired by tabby. This project is not associated with the tabby project in any way.
