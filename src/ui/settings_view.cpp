@@ -158,9 +158,10 @@ const wchar_t* auth_method_display(AuthMethod m) noexcept {
 const wchar_t* backdrop_display(BackdropStyle b) noexcept {
     switch (b) {
     case BackdropStyle::Mica:    return L"Windows 11 Mica";
-    case BackdropStyle::Acrylic: return L"Acrylic";
+    case BackdropStyle::MicaAlt: return L"Windows 11 Mica Alt";
+    case BackdropStyle::Acrylic: return L"Windows 11 Acrylic";
     case BackdropStyle::None:
-    default:                     return L"Solid Dark";
+    default:                     return L"Clear (No Blur)";
     }
 }
 
@@ -188,12 +189,15 @@ constexpr int kToggleCopyOnSelect = 2;
 constexpr int kToggleStrictHostKey = 3;
 constexpr int kToggleAllowOsc52 = 4;
 constexpr int kToggleAutoRestoreSession = 5;
+constexpr int kToggleScrollOnPaste = 6;
+constexpr int kToggleTransparentBg = 7;
 
 constexpr int kEnumBackdrop = 1;
 constexpr int kEnumCursorStyle = 2;
 constexpr int kEnumTermType = 3;
 constexpr int kEnumAuthMethod = 4;
 constexpr int kEnumBgFit = 5;
+constexpr int kEnumJumpHost = 6;
 
 constexpr int kStepFontSizeDec = 10, kStepFontSizeInc = 11;
 constexpr int kStepLineHeightDec = 12, kStepLineHeightInc = 13;
@@ -204,6 +208,7 @@ constexpr int kStepTimeoutDec = 20, kStepTimeoutInc = 21;
 constexpr int kStepBgOpacityDec = 22, kStepBgOpacityInc = 23;
 constexpr int kStepBgBrightnessDec = 24, kStepBgBrightnessInc = 25;
 constexpr int kStepBgBlurDec = 26, kStepBgBlurInc = 27;
+constexpr int kStepWinOpacityDec = 28, kStepWinOpacityInc = 29;
 
 struct HotkeyRowDef {
     const char* key;
@@ -268,6 +273,22 @@ void SettingsView::open_new_profile_editor() {
 
 void SettingsView::set_toast(std::string msg) {
     toast_msg_ = std::move(msg);
+    toast_set_tick_ = toast_msg_.empty() ? 0 : GetTickCount64();
+}
+
+float SettingsView::current_toast_alpha() noexcept {
+    if (toast_msg_.empty()) return 0.0f;
+    constexpr uint64_t kHoldMs = 3000;
+    constexpr uint64_t kFadeMs = 800;
+    const uint64_t elapsed = (toast_set_tick_ > 0) ? (GetTickCount64() - toast_set_tick_) : 0;
+    if (elapsed >= kHoldMs + kFadeMs) {
+        clear_toast();
+        return 0.0f;
+    }
+    if (elapsed > kHoldMs) {
+        return 1.0f - static_cast<float>(elapsed - kHoldMs) / static_cast<float>(kFadeMs);
+    }
+    return 1.0f;
 }
 
 void SettingsView::clear_editor() {
@@ -281,6 +302,7 @@ void SettingsView::clear_editor() {
     ed_group_.clear();
     ed_strict_ = true;
     ed_forward_agent_ = false;
+    ed_jump_host_.clear();
     ed_has_saved_secret_ = false;
     ed_secret_.wipe();
     toast_msg_.clear();
@@ -297,6 +319,7 @@ void SettingsView::begin_edit_profile(const SshProfile& p) {
     ed_group_ = p.group;
     ed_strict_ = p.strict_host_key;
     ed_forward_agent_ = p.forward_agent;
+    ed_jump_host_ = p.jump_host;
     ed_has_saved_secret_ = p.has_saved_password || p.has_saved_passphrase;
     ed_secret_.wipe();
     editing_profile_ = true;
@@ -307,7 +330,7 @@ void SettingsView::begin_edit_profile(const SshProfile& p) {
 
 bool SettingsView::commit_editor(ProfileStore& profiles, SshProfile* saved_out) {
     if (ed_host_.empty()) {
-        toast_msg_ = "Please enter a Host / IP address.";
+        set_toast("Please enter a Host / IP address.");
         return false;
     }
     SshProfile p;
@@ -325,6 +348,7 @@ bool SettingsView::commit_editor(ProfileStore& profiles, SshProfile* saved_out) 
     p.group = ed_group_;
     p.strict_host_key = ed_strict_;
     p.forward_agent = ed_forward_agent_;
+    p.jump_host = ed_jump_host_;
 
     std::optional<SecureString> pw_opt, pp_opt;
     if (!ed_secret_.empty()) {
@@ -340,7 +364,7 @@ bool SettingsView::commit_editor(ProfileStore& profiles, SshProfile* saved_out) 
     ed_id_ = saved.id;
     editing_profile_ = false;
     focused_input_ = InputId::None;
-    toast_msg_ = "Profile saved.";
+    set_toast("Profile saved.");
     return true;
 }
 
@@ -399,8 +423,8 @@ void SettingsView::draw_sidebar(
     const SettingsFonts& fonts,
     D2D1_RECT_F sidebar_rc,
     const AppConfig& config) {
-    // Subtle translucent/elevated sidebar background (shows blurred wallpaper subtly when active)
-    const float sb_alpha = config.background_image.empty() ? 0.96f : 0.78f;
+    // Subtle translucent/elevated sidebar background (harmonizes with OS transparency or wallpaper)
+    const float sb_alpha = (config.transparent_background || !config.background_image.empty()) ? 0.72f : 0.96f;
     brush->SetColor(to_d2d(config.colors.tab_bar_bg, sb_alpha));
     rt->FillRectangle(sidebar_rc, brush);
 
@@ -680,7 +704,7 @@ void SettingsView::draw_profiles_page(
     const ProfileStore& profiles,
     bool caret_on) {
     if (editing_profile_) {
-        draw_profile_editor(rt, brush, fonts, x, y, w, config, caret_on);
+        draw_profile_editor(rt, brush, fonts, x, y, w, config, profiles, caret_on);
         return;
     }
 
@@ -750,11 +774,11 @@ void SettingsView::draw_profiles_page(
                 L"Import ~/.ssh/config", false, false, HitKind::ImportOpenSsh, 0, {}, config);
     y += 48.0f;
 
-    if (!toast_msg_.empty()) {
+    if (const float t_alpha = current_toast_alpha(); t_alpha > 0.01f) {
         const D2D1_RECT_F tr = D2D1::RectF(x, y, x + w, y + 30.0f);
-        brush->SetColor(to_d2d(config.colors.accent, 0.14f));
+        brush->SetColor(to_d2d(config.colors.accent, 0.14f * t_alpha));
         rt->FillRoundedRectangle(D2D1::RoundedRect(tr, 6.0f, 6.0f), brush);
-        brush->SetColor(to_d2d(config.colors.accent));
+        brush->SetColor(to_d2d(config.colors.accent, t_alpha));
         const std::wstring wt = utf8_to_wide(toast_msg_);
         rt->DrawTextW(wt.c_str(), static_cast<UINT32>(wt.size()), fonts.body,
                       D2D1::RectF(tr.left + 12.0f, tr.top, tr.right - 12.0f, tr.bottom), brush);
@@ -792,6 +816,10 @@ void SettingsView::draw_profiles_page(
         sub += auth_method_to_string(p.auth_method);
         if (!p.key_path.empty()) sub += " (" + p.key_path + ")";
         if (p.forward_agent) sub += "  ·  agent-fwd";
+        if (!p.jump_host.empty()) {
+            const auto* jp = profiles.find_by_id(p.jump_host);
+            sub += "  ·  via " + (jp ? jp->name : p.jump_host);
+        }
 
         const float right_btns_w = 196.0f;
         brush->SetColor(to_d2d(config.colors.foreground));
@@ -842,6 +870,7 @@ void SettingsView::draw_profile_editor(
     float& y,
     float w,
     const AppConfig& config,
+    const ProfileStore& profiles,
     bool caret_on) {
     draw_button(rt, brush, fonts, D2D1::RectF(x, y, x + 136.0f, y + 30.0f),
                 L"← Back to Profiles", false, false, HitKind::EditorBack, 0, {}, config);
@@ -850,11 +879,11 @@ void SettingsView::draw_profile_editor(
     draw_section_header(rt, brush, fonts, x, y, w,
                         ed_id_.empty() ? L"New SSH Profile" : L"Edit SSH Profile", config);
 
-    if (!toast_msg_.empty()) {
+    if (const float t_alpha = current_toast_alpha(); t_alpha > 0.01f) {
         const D2D1_RECT_F tr = D2D1::RectF(x, y, x + w, y + 30.0f);
-        brush->SetColor(D2D1::ColorF(0.95f, 0.35f, 0.35f, 0.16f));
+        brush->SetColor(D2D1::ColorF(0.95f, 0.35f, 0.35f, 0.16f * t_alpha));
         rt->FillRoundedRectangle(D2D1::RoundedRect(tr, 6.0f, 6.0f), brush);
-        brush->SetColor(D2D1::ColorF(1.0f, 0.55f, 0.50f, 1.0f));
+        brush->SetColor(D2D1::ColorF(1.0f, 0.55f, 0.50f, t_alpha));
         const std::wstring wt = utf8_to_wide(toast_msg_);
         rt->DrawTextW(wt.c_str(), static_cast<UINT32>(wt.size()), fonts.body,
                       D2D1::RectF(tr.left + 12.0f, tr.top, tr.right - 12.0f, tr.bottom), brush);
@@ -917,6 +946,38 @@ void SettingsView::draw_profile_editor(
     y += 44.0f;
 
     labeled_input(L"Group (optional)", InputId::ProfGroup, ed_group_, L"Production / Homelab", false);
+
+    // Jump Host (ProxyJump / Bastion) dropdown selector
+    brush->SetColor(to_d2d(config.colors.foreground));
+    rt->DrawTextW(L"Jump Host", 9, fonts.body_bold, D2D1::RectF(x, y, x + 160.0f, y + 34.0f), brush);
+    {
+        const D2D1_RECT_F pill = D2D1::RectF(x + 165.0f, y, x + w, y + 34.0f);
+        const bool is_open = (dropdown_.open && dropdown_.dropdown_id == kEnumJumpHost);
+        const bool hov = pt_in_rect(hover_x_, hover_y_, pill);
+        brush->SetColor(D2D1::ColorF(0.04f, 0.05f, 0.07f, 0.96f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(pill, 6.0f, 6.0f), brush);
+        brush->SetColor(is_open ? to_d2d(config.colors.accent)
+                                : (hov ? to_d2d(config.colors.accent, 0.8f) : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f)));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(pill, 6.0f, 6.0f), brush, is_open ? 1.5f : 1.0f);
+
+        std::wstring jdisp = L"None (Direct connection)";
+        if (!ed_jump_host_.empty()) {
+            if (const auto* jp = profiles.find_by_id(ed_jump_host_)) {
+                jdisp = utf8_to_wide(jp->name + " (" + jp->host + ")");
+            } else {
+                jdisp = utf8_to_wide(ed_jump_host_);
+            }
+        }
+        brush->SetColor(ed_jump_host_.empty() ? to_d2d(config.colors.tab_inactive_fg) : to_d2d(config.colors.foreground));
+        rt->DrawTextW(jdisp.c_str(), static_cast<UINT32>(jdisp.size()), fonts.body,
+                      D2D1::RectF(pill.left + 12.0f, pill.top, pill.right - 26.0f, pill.bottom),
+                      brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        brush->SetColor(to_d2d(is_open ? config.colors.accent : config.colors.tab_inactive_fg));
+        rt->DrawTextW(is_open ? L"▴" : L"▾", 1, fonts.body, D2D1::RectF(pill.right - 22.0f, pill.top, pill.right - 6.0f, pill.bottom), brush);
+        hits_.push_back({pill, HitKind::EditorCycleJumpHost, kEnumJumpHost, {}});
+    }
+    y += 44.0f;
+
     labeled_input(L"Password / Pass", InputId::ProfSecret, ed_secret_.view(),
                   ed_has_saved_secret_ ? L"Saved in CredManager (leave blank to keep)"
                                        : L"Optional (stored in Windows Credential Manager)",
@@ -1017,8 +1078,18 @@ void SettingsView::draw_appearance_page(
     draw_stepper_row(rt, brush, fonts, x, y, w, L"Window padding", L"Inner margin around the terminal grid",
                      buf, InputId::NumPadding, kStepPaddingDec, kStepPaddingInc, caret_on, config);
 
-    draw_pill_row(rt, brush, fonts, x, y, w, L"Window backdrop", L"Windows 11 DWM glass/mica surface style",
+    draw_toggle_row(rt, brush, fonts, x, y, w, L"Transparent background (OS backdrop)",
+                    L"Let the Windows desktop / Mica / Acrylic backdrop show through the terminal",
+                    config.transparent_background, kToggleTransparentBg, config);
+
+    draw_pill_row(rt, brush, fonts, x, y, w, L"Backdrop style",
+                  L"OS backdrop material when transparent (Mica samples desktop wallpaper, Acrylic blurs behind)",
                   backdrop_display(config.backdrop), kEnumBackdrop, config);
+
+    std::swprintf(buf, 32, L"%.0f%%", config.opacity * 100.0f);
+    draw_stepper_row(rt, brush, fonts, x, y, w, L"Background opacity",
+                     L"Theme tint over OS backdrop when transparent (0% = pure glass, Clear min 30%)",
+                     buf, InputId::NumWinOpacity, kStepWinOpacityDec, kStepWinOpacityInc, caret_on, config);
 
     draw_pill_row(rt, brush, fonts, x, y, w, L"Cursor shape", L"Default visual cursor indicator",
                   cursor_display(config.cursor_style), kEnumCursorStyle, config);
@@ -1151,6 +1222,10 @@ void SettingsView::draw_terminal_page(
     draw_toggle_row(rt, brush, fonts, x, y, w, L"Copy on select",
                     L"Automatically copy highlighted terminal text to clipboard",
                     config.copy_on_select, kToggleCopyOnSelect, config);
+
+    draw_toggle_row(rt, brush, fonts, x, y, w, L"Scroll to bottom on paste",
+                    L"Automatically scroll to the live prompt when pasting while scrolled up",
+                    config.scroll_on_paste, kToggleScrollOnPaste, config);
 
     draw_toggle_row(rt, brush, fonts, x, y, w, L"Allow remote clipboard write (OSC 52)",
                     L"Allow remote SSH apps (e.g. tmux/vim) to write to clipboard (reads always blocked)",
@@ -1408,9 +1483,9 @@ void SettingsView::draw_sessions_page(
         L"Launches instantly when 1 session exists (or your ★ default); otherwise prompts you to choose",
         config.auto_restore_session, kToggleAutoRestoreSession, config);
 
-    if (!toast_msg_.empty()) {
+    if (const float t_alpha = current_toast_alpha(); t_alpha > 0.01f) {
         const std::wstring wt = utf8_to_wide(toast_msg_);
-        brush->SetColor(to_d2d(config.colors.accent));
+        brush->SetColor(to_d2d(config.colors.accent, t_alpha));
         rt->DrawTextW(wt.c_str(), static_cast<UINT32>(wt.size()), fonts.sub,
                       D2D1::RectF(x, y, x + w, y + 22.0f), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         y += 28.0f;
@@ -1626,7 +1701,7 @@ void SettingsView::draw_dropdown_popup(
     }
 }
 
-void SettingsView::open_dropdown_for(int dropdown_id, D2D1_RECT_F anchor, const AppConfig& config) {
+void SettingsView::open_dropdown_for(int dropdown_id, D2D1_RECT_F anchor, const AppConfig& config, const ProfileStore* profiles) {
     if (dropdown_.open && dropdown_.dropdown_id == dropdown_id) {
         dropdown_.open = false;
         return;
@@ -1636,10 +1711,11 @@ void SettingsView::open_dropdown_for(int dropdown_id, D2D1_RECT_F anchor, const 
     dropdown_.dropdown_id = dropdown_id;
     dropdown_.anchor = anchor;
     dropdown_.options.clear();
+    dropdown_.str_values.clear();
     dropdown_.selected_index = 0;
 
     if (dropdown_id == kEnumBackdrop) {
-        dropdown_.options = {L"Solid Dark", L"Windows 11 Mica", L"Acrylic"};
+        dropdown_.options = {L"Clear (No Blur)", L"Windows 11 Mica", L"Windows 11 Acrylic", L"Windows 11 Mica Alt"};
         dropdown_.selected_index = static_cast<int>(config.backdrop);
     } else if (dropdown_id == kEnumCursorStyle) {
         dropdown_.options = {L"Block", L"Beam (Bar)", L"Underline"};
@@ -1661,6 +1737,27 @@ void SettingsView::open_dropdown_for(int dropdown_id, D2D1_RECT_F anchor, const 
     } else if (dropdown_id == kEnumBgFit) {
         dropdown_.options = {L"Cover (Fill)", L"Contain (Fit)", L"Stretch"};
         dropdown_.selected_index = static_cast<int>(config.background_fit);
+    } else if (dropdown_id == kEnumJumpHost) {
+        dropdown_.options.push_back(L"None (Direct connection)");
+        dropdown_.str_values.push_back("");
+        dropdown_.selected_index = 0;
+        bool matched = ed_jump_host_.empty();
+        if (profiles) {
+            for (const auto& p : profiles->profiles()) {
+                if (!ed_id_.empty() && p.id == ed_id_) continue; // Cannot jump through self
+                dropdown_.options.push_back(utf8_to_wide(p.name + "  (" + p.host + ")"));
+                dropdown_.str_values.push_back(p.id);
+                if (!matched && (ed_jump_host_ == p.id || ed_jump_host_ == p.name)) {
+                    dropdown_.selected_index = static_cast<int>(dropdown_.str_values.size()) - 1;
+                    matched = true;
+                }
+            }
+        }
+        if (!matched && !ed_jump_host_.empty()) {
+            dropdown_.options.push_back(utf8_to_wide(ed_jump_host_ + "  (custom)"));
+            dropdown_.str_values.push_back(ed_jump_host_);
+            dropdown_.selected_index = static_cast<int>(dropdown_.str_values.size()) - 1;
+        }
     } else {
         dropdown_.open = false;
     }
@@ -1673,7 +1770,7 @@ void SettingsView::apply_dropdown_selection(
     const SettingsCallbacks& cb) {
     dropdown_.open = false;
     if (dropdown_id == kEnumBackdrop) {
-        config.backdrop = static_cast<BackdropStyle>(std::clamp(option_idx, 0, 2));
+        config.backdrop = static_cast<BackdropStyle>(std::clamp(option_idx, 0, 3));
         if (cb.on_config_changed) cb.on_config_changed();
     } else if (dropdown_id == kEnumCursorStyle) {
         config.cursor_style = static_cast<CursorStyle>(std::clamp(option_idx, 0, 2));
@@ -1687,6 +1784,10 @@ void SettingsView::apply_dropdown_selection(
     } else if (dropdown_id == kEnumBgFit) {
         config.background_fit = static_cast<BackgroundFit>(std::clamp(option_idx, 0, 2));
         if (cb.on_config_changed) cb.on_config_changed();
+    } else if (dropdown_id == kEnumJumpHost) {
+        if (option_idx >= 0 && static_cast<size_t>(option_idx) < dropdown_.str_values.size()) {
+            ed_jump_host_ = dropdown_.str_values[static_cast<size_t>(option_idx)];
+        }
     }
 }
 
@@ -1710,6 +1811,7 @@ bool SettingsView::is_numeric_input(InputId id) noexcept {
     case InputId::NumFontSize:
     case InputId::NumLineHeight:
     case InputId::NumPadding:
+    case InputId::NumWinOpacity:
     case InputId::NumScrollback:
     case InputId::NumKeepalive:
     case InputId::NumTimeout:
@@ -1732,6 +1834,7 @@ void SettingsView::begin_numeric_edit(InputId id, const AppConfig& config) {
     case InputId::NumFontSize:     std::snprintf(buf, sizeof(buf), "%.1f", config.font_size); break;
     case InputId::NumLineHeight:   std::snprintf(buf, sizeof(buf), "%.2f", config.line_height); break;
     case InputId::NumPadding:      std::snprintf(buf, sizeof(buf), "%d", config.padding); break;
+    case InputId::NumWinOpacity:   std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(std::lround(config.opacity * 100.0f))); break;
     case InputId::NumScrollback:   std::snprintf(buf, sizeof(buf), "%d", config.scrollback_lines); break;
     case InputId::NumKeepalive:    std::snprintf(buf, sizeof(buf), "%d", config.keepalive_interval_sec); break;
     case InputId::NumTimeout:      std::snprintf(buf, sizeof(buf), "%d", config.connect_timeout_sec); break;
@@ -1759,6 +1862,8 @@ void SettingsView::commit_numeric_edit(AppConfig& config, const SettingsCallback
             config.line_height = std::clamp(std::stof(num_edit_buf_), 0.85f, 2.2f);
         } else if (id == InputId::NumPadding) {
             config.padding = std::clamp(std::stoi(num_edit_buf_), 0, 48);
+        } else if (id == InputId::NumWinOpacity) {
+            config.opacity = std::clamp(std::stof(num_edit_buf_) / 100.0f, 0.0f, 1.0f);
         } else if (id == InputId::NumScrollback) {
             config.scrollback_lines = std::clamp(std::stoi(num_edit_buf_), 0, 200000);
         } else if (id == InputId::NumKeepalive) {
@@ -1798,7 +1903,8 @@ bool SettingsView::on_mouse_down(
                 apply_dropdown_selection(dropdown_.dropdown_id, it->param, config, cb);
                 return true;
             }
-            if ((it->kind == HitKind::CycleEnum || it->kind == HitKind::EditorCycleAuth) &&
+            if ((it->kind == HitKind::CycleEnum || it->kind == HitKind::EditorCycleAuth ||
+                 it->kind == HitKind::EditorCycleJumpHost) &&
                 it->param == dropdown_.dropdown_id) {
                 dropdown_.open = false;
                 return true;
@@ -1845,6 +1951,14 @@ bool SettingsView::on_mouse_down(
             else if (it->param == kToggleStrictHostKey) config.strict_host_key_checking = !config.strict_host_key_checking;
             else if (it->param == kToggleAllowOsc52) config.allow_osc52_clipboard = !config.allow_osc52_clipboard;
             else if (it->param == kToggleAutoRestoreSession) config.auto_restore_session = !config.auto_restore_session;
+            else if (it->param == kToggleScrollOnPaste) config.scroll_on_paste = !config.scroll_on_paste;
+            else if (it->param == kToggleTransparentBg) {
+                config.transparent_background = !config.transparent_background;
+                // Ensure the OS backdrop is immediately visible when turning transparency on from an opaque default
+                if (config.transparent_background && config.opacity > 0.92f) {
+                    config.opacity = 0.78f;
+                }
+            }
             if (cb.on_config_changed) cb.on_config_changed();
             return true;
 
@@ -1872,6 +1986,8 @@ bool SettingsView::on_mouse_down(
             case kStepBgBrightnessInc: config.background_brightness = std::clamp(std::round((config.background_brightness + 0.10f) * 100.0f) / 100.0f, 0.1f, 2.0f); break;
             case kStepBgBlurDec:       config.background_blur = std::clamp(config.background_blur - 2.0f, 0.0f, 40.0f); break;
             case kStepBgBlurInc:       config.background_blur = std::clamp(config.background_blur + 2.0f, 0.0f, 40.0f); break;
+            case kStepWinOpacityDec:   config.opacity = std::clamp(std::round((config.opacity - 0.05f) * 100.0f) / 100.0f, 0.0f, 1.0f); break;
+            case kStepWinOpacityInc:   config.opacity = std::clamp(std::round((config.opacity + 0.05f) * 100.0f) / 100.0f, 0.0f, 1.0f); break;
             default: break;
             }
             if (cb.on_config_changed) cb.on_config_changed();
@@ -1904,7 +2020,7 @@ bool SettingsView::on_mouse_down(
             if (profiles.remove(it->str_param)) {
                 std::string err;
                 (void)profiles.save(&err);
-                toast_msg_ = "Profile deleted.";
+                set_toast("Profile deleted.");
             }
             return true;
 
@@ -1933,7 +2049,7 @@ bool SettingsView::on_mouse_down(
                 std::string err;
                 (void)profiles.save(&err);
             }
-            toast_msg_ = "Imported " + std::to_string(added) + " profile(s) from ~/.ssh/config.";
+            set_toast("Imported " + std::to_string(added) + " profile(s) from ~/.ssh/config.");
             return true;
         }
 
@@ -1945,7 +2061,11 @@ bool SettingsView::on_mouse_down(
             return true;
 
         case HitKind::EditorCycleAuth:
-            open_dropdown_for(kEnumAuthMethod, it->rect, config);
+            open_dropdown_for(kEnumAuthMethod, it->rect, config, &profiles);
+            return true;
+
+        case HitKind::EditorCycleJumpHost:
+            open_dropdown_for(kEnumJumpHost, it->rect, config, &profiles);
             return true;
 
         case HitKind::DropdownOption:
@@ -2010,9 +2130,9 @@ bool SettingsView::on_mouse_down(
                 if (cb.on_save_session(session_name_input_, {})) {
                     session_name_input_.clear();
                     focused_input_ = InputId::None;
-                    toast_msg_ = "Workspace session saved.";
+                    set_toast("Workspace session saved.");
                 } else {
-                    toast_msg_ = "Open at least one SSH, PowerShell, or CMD tab first.";
+                    set_toast("Open at least one SSH, PowerShell, or CMD tab first.");
                 }
             }
             return true;
@@ -2027,9 +2147,9 @@ bool SettingsView::on_mouse_down(
         case HitKind::SessionOverwrite:
             if (cb.on_save_session) {
                 if (cb.on_save_session({}, it->str_param)) {
-                    toast_msg_ = "Saved session updated with current workspace.";
+                    set_toast("Saved session updated with current workspace.");
                 } else {
-                    toast_msg_ = "Open at least one terminal tab to update this session.";
+                    set_toast("Open at least one terminal tab to update this session.");
                 }
             }
             return true;
@@ -2037,14 +2157,14 @@ bool SettingsView::on_mouse_down(
         case HitKind::SessionToggleDefault:
             if (cb.on_toggle_default_session) {
                 cb.on_toggle_default_session(it->str_param);
-                toast_msg_ = "Updated default startup session.";
+                set_toast("Updated default startup session.");
             }
             return true;
 
         case HitKind::SessionDelete:
             if (cb.on_delete_session) {
                 cb.on_delete_session(it->str_param);
-                toast_msg_ = "Saved session removed.";
+                set_toast("Saved session removed.");
             }
             return true;
 
@@ -2145,6 +2265,7 @@ std::string* SettingsView::active_plain_input(AppConfig& config) noexcept {
     case InputId::NumFontSize:
     case InputId::NumLineHeight:
     case InputId::NumPadding:
+    case InputId::NumWinOpacity:
     case InputId::NumScrollback:
     case InputId::NumKeepalive:
     case InputId::NumTimeout:
@@ -2315,9 +2436,9 @@ bool SettingsView::on_keydown(
                 if (cb.on_save_session(session_name_input_, {})) {
                     session_name_input_.clear();
                     focused_input_ = InputId::None;
-                    toast_msg_ = "Workspace session saved.";
+                    set_toast("Workspace session saved.");
                 } else {
-                    toast_msg_ = "Open at least one SSH, PowerShell, or CMD tab first.";
+                    set_toast("Open at least one SSH, PowerShell, or CMD tab first.");
                 }
             }
             return true;

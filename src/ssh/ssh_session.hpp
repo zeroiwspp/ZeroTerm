@@ -41,6 +41,7 @@ struct SftpEvent {
     Kind kind = Kind::Status;
     std::string path;
     std::string message;
+    std::string jump_target; // Empty = direct host, non-empty = jumped SFTP target (e.g. "user@hostB")
     std::vector<ssh::SftpEntry> entries;
     uint64_t bytes_done = 0;
     uint64_t bytes_total = 0;
@@ -85,7 +86,8 @@ public:
         int rows,
         int connect_timeout_sec,
         std::string known_hosts_file,
-        SshCallbacks callbacks);
+        SshCallbacks callbacks,
+        std::vector<SshProfile> jump_chain = {});
 
     void disconnect();
 
@@ -97,8 +99,11 @@ public:
 
     // Thread-safe multiplexed SFTP operations (executed on the SSH worker thread).
     void sftp_list_dir(std::string remote_path);
+    void sftp_set_jump_target(std::string target);
     void sftp_close();
     void sftp_download(std::string remote_path, std::wstring local_wpath);
+    void sftp_download_dir(std::string remote_dir, std::wstring local_dest_dir);
+    void sftp_download_dir_as_tar(std::string remote_dir, std::string archive_root_name, std::wstring local_tar_wpath);
     void sftp_upload(std::wstring local_wpath, std::string remote_path);
     void sftp_mkdir(std::string remote_path);
     void sftp_delete(std::string remote_path, bool is_dir);
@@ -123,17 +128,34 @@ private:
         int init_cols,
         int init_rows,
         int connect_timeout_sec,
-        std::string known_hosts_file);
+        std::string known_hosts_file,
+        std::vector<SshProfile> jump_chain);
 
     void set_state(SessionState s, std::string_view msg = {});
-    bool authenticate(ssh::SshTransport& transport, std::stop_token st, std::string& err_out);
+    bool authenticate(
+        ssh::SshTransport& transport,
+        const SshProfile& prof,
+        std::stop_token st,
+        std::string& err_out);
+    bool connect_verify_and_auth(
+        ssh::SshTransport& transport,
+        ssh::SshTransport* via_jump,
+        const SshProfile& prof,
+        int connect_timeout_sec,
+        const std::string& known_hosts_file,
+        std::string_view role_prefix,
+        std::stop_token st,
+        std::string& err_out);
     void push_rx_blocking(std::span<const uint8_t> data, std::stop_token st);
 
     struct SftpTask {
         enum class Op : uint8_t {
             ListDir,
+            SetJumpTarget,
             Close,
             Download,
+            DownloadDir,
+            DownloadDirTar,
             Upload,
             Mkdir,
             Delete,

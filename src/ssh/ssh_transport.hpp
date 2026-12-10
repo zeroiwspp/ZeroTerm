@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <span>
@@ -58,8 +59,20 @@ public:
         std::stop_token st,
         std::string& err_out);
 
+    // 1b. Connect through an already-authenticated jump/bastion SshTransport via RFC 4254 "direct-tcpip".
+    // Performs full end-to-end SSH banner exchange & Curve25519 KEX directly with the target host.
+    [[nodiscard]] bool connect_and_handshake_via_jump(
+        SshTransport& jump_transport,
+        std::string_view host,
+        uint16_t port,
+        int timeout_sec,
+        std::stop_token st,
+        std::string& err_out);
+
     void close() noexcept;
-    [[nodiscard]] bool is_connected() const noexcept { return sock_ != kInvalidSock; }
+    [[nodiscard]] bool is_connected() const noexcept {
+        return sock_ != kInvalidSock || (jump_transport_ != nullptr && jump_transport_->tunnel_open());
+    }
 
     // Server host key details available immediately after connect_and_handshake().
     [[nodiscard]] const std::string& server_host_key_type() const noexcept { return server_host_key_type_; }
@@ -110,6 +123,9 @@ public:
     void set_agent_forward_handler(AgentForwardHandler handler) {
         agent_forward_handler_ = std::move(handler);
     }
+    void set_agent_forwarding_enabled(bool enabled) noexcept {
+        agent_forwarding_enabled_ = enabled;
+    }
 
     [[nodiscard]] bool open_shell(
         std::string_view term_type,
@@ -128,18 +144,34 @@ public:
     void send_disconnect_graceful() noexcept;
 
     // 6. Multiplexed RFC 4254 SFTP subsystem channel over the same authenticated transport.
+    // If jump_exec_cmd is non-empty, opens a session channel with agent forwarding + "exec" (e.g. ssh -s hostB sftp).
     [[nodiscard]] bool open_sftp_channel(
         const std::function<void(std::span<const uint8_t>)>& on_shell_data,
         std::stop_token st,
-        std::string& err_out);
+        std::string& err_out,
+        std::string_view jump_exec_cmd = {},
+        bool request_agent_forward = true);
     void close_sftp_channel() noexcept;
     [[nodiscard]] bool sftp_open() const noexcept { return sftp_ch_.open && !sftp_ch_.closed && !sftp_ch_.eof; }
+    [[nodiscard]] const std::string& sftp_last_stderr() const noexcept { return sftp_stderr_; }
     [[nodiscard]] bool send_sftp_data(
         std::span<const uint8_t> data,
         const std::function<void(std::span<const uint8_t>)>& on_shell_data,
         const std::function<void(std::span<const uint8_t>)>& on_sftp_data,
         std::stop_token st,
         std::string& err_out);
+
+    // 7. RFC 4254 "direct-tcpip" tunnel channel (used when acting as a ProxyJump bastion for an inner SshTransport).
+    [[nodiscard]] bool open_direct_tcpip_channel(
+        std::string_view dest_host,
+        uint16_t dest_port,
+        std::stop_token st,
+        std::string& err_out);
+    void close_direct_tcpip_channel() noexcept;
+    [[nodiscard]] bool tunnel_open() const noexcept { return tunnel_ch_.open && !tunnel_ch_.closed && !tunnel_ch_.eof; }
+    [[nodiscard]] bool tunnel_send(std::span<const uint8_t> data, std::stop_token st, std::string& err_out);
+    [[nodiscard]] bool tunnel_recv_exact(std::span<uint8_t> out, int timeout_ms, std::stop_token st, std::string& err_out);
+    [[nodiscard]] int tunnel_wait_readable(int timeout_ms, std::stop_token st);
 
     // Poll socket for up to timeout_ms and dispatch incoming shell + SFTP channel packets.
     // Returns false when shell channel closes or transport errors.
@@ -160,6 +192,8 @@ private:
     static constexpr uint32_t kMaxWirePacket = 262144;
     static constexpr size_t kMaxAgentChannels = 16;
     static constexpr size_t kMaxAgentFrameLen = 262144;
+    static constexpr size_t kMaxDeferredPackets = 4096;
+    static constexpr size_t kMaxDeferredBytes = 64u * 1024u * 1024u;
     static constexpr uint64_t kRekeyByteLimit = 1ULL * 1024 * 1024 * 1024; // 1 GiB
     static constexpr uint64_t kRekeyPacketLimit = (1ULL << 28);            // ~268M packets
     static constexpr uint64_t kHardPacketLimit = (1ULL << 31);             // hard nonce-wrap ceiling
@@ -180,6 +214,9 @@ private:
         void increment_gcm_iv() noexcept;
     };
 
+    bool handshake_after_connect(int timeout_sec, std::stop_token st, std::string& err_out);
+    bool pump_tunnel_packet(int timeout_ms, std::stop_token st, std::string& err_out);
+
     bool send_raw_all(std::span<const uint8_t> bytes, std::stop_token st, std::string& err_out);
     bool recv_raw_exact(std::span<uint8_t> out, int timeout_ms, std::stop_token st, std::string& err_out);
     int wait_readable(int timeout_ms, std::stop_token st);
@@ -187,7 +224,22 @@ private:
     bool send_packet(std::span<const uint8_t> payload, std::stop_token st, std::string& err_out);
     bool recv_packet(std::vector<uint8_t>& payload_out, int timeout_ms, std::stop_token st, std::string& err_out);
 
-    // Read next packet while transparently handling IGNORE / DEBUG / GLOBAL_REQUEST / rekeying.
+    enum class RecvPacketResult : uint8_t {
+        Packet,
+        HandledTransport,
+        Error,
+    };
+
+    // Read a single packet (or pop one buffered before a mid-session rekey) and handle
+    // transport-level messages (IGNORE / DEBUG / PING / GLOBAL_REQUEST / KEXINIT) without
+    // blocking for a subsequent packet when the socket goes idle.
+    RecvPacketResult recv_one_packet_filtered(
+        std::vector<uint8_t>& payload_out,
+        int timeout_ms,
+        std::stop_token st,
+        std::string& err_out);
+
+    // Read next non-transport packet while transparently handling IGNORE / DEBUG / GLOBAL_REQUEST / rekeying.
     bool recv_packet_filtered(std::vector<uint8_t>& payload_out, int timeout_ms, std::stop_token st, std::string& err_out);
 
     bool perform_kex(
@@ -252,6 +304,7 @@ private:
         std::string& err_out);
 
     uintptr_t sock_ = kInvalidSock;
+    SshTransport* jump_transport_ = nullptr;
 
     std::string client_banner_ = "SSH-2.0-ZeroTerm_0.1";
     std::string server_banner_;
@@ -280,9 +333,15 @@ private:
     MacAlgo pending_c2s_mac_ = MacAlgo::None;
     MacAlgo pending_s2c_mac_ = MacAlgo::None;
 
-    // Multiplexed channels (0 = interactive shell, >=1 = SFTP subsystem & forwarded auth-agent channels)
+    // Multiplexed channels (0 = interactive shell, >=1 = SFTP, direct-tcpip tunnel, & forwarded auth-agent channels)
     ChannelState shell_ch_{};
     ChannelState sftp_ch_{};
+    ChannelState tunnel_ch_{};
+    std::vector<uint8_t> tunnel_rx_;
+    size_t tunnel_rx_off_ = 0;
+    std::string sftp_stderr_;
+    std::deque<std::vector<uint8_t>> deferred_rx_packets_;
+    size_t deferred_rx_bytes_ = 0;
     std::vector<AgentChannel> agent_channels_;
     uint32_t next_extra_local_id_ = 1;
     bool agent_forwarding_enabled_ = false;

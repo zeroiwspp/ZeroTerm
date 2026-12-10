@@ -42,6 +42,7 @@ struct SshProfile {
     int keepalive_sec = 30;
     bool strict_host_key = true;
     bool forward_agent = false; // Opt-in SSH agent forwarding (OpenSSH Agent / Pageant), OFF by default for security
+    std::string jump_host;      // Optional ProxyJump bastion: saved profile ID/name OR "user@host[:port]"
 
     // Runtime-queried flags (never persisted as secrets in TOML)
     bool has_saved_password = false;
@@ -81,6 +82,12 @@ public:
     [[nodiscard]] const std::vector<SshProfile>& profiles() const noexcept { return profiles_; }
     [[nodiscard]] const SshProfile* find_by_id(std::string_view id) const noexcept;
     [[nodiscard]] const SshProfile* find_by_name(std::string_view name) const noexcept;
+
+    // Resolve target.jump_host (supporting multi-hop chains A -> B -> C with cycle detection, max 5 hops)
+    // into an outer-to-inner list of intermediate bastion profiles.
+    [[nodiscard]] std::vector<SshProfile> resolve_jump_chain(
+        const SshProfile& target,
+        bool enforce_strict_host_key = false) const;
 
     // Insert or update a profile (assigns a unique ID if empty).
     // If password / passphrase is provided, stores it securely in Windows Credential Manager.

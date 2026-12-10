@@ -56,7 +56,8 @@ void SshSession::set_state(SessionState s, std::string_view msg) {
 
 void SshSession::connect(const SshProfile &profile, std::string term_type,
                          int cols, int rows, int connect_timeout_sec,
-                         std::string known_hosts_file, SshCallbacks callbacks) {
+                         std::string known_hosts_file, SshCallbacks callbacks,
+                         std::vector<SshProfile> jump_chain) {
   disconnect();
 
   profile_ = profile;
@@ -77,9 +78,10 @@ void SshSession::connect(const SshProfile &profile, std::string term_type,
 
   worker_ = std::jthread(
       [this, term = std::move(term_type), cols, rows,
-       timeout = connect_timeout_sec,
-       kh = std::move(known_hosts_file)](std::stop_token st) mutable {
-        worker_main(st, std::move(term), cols, rows, timeout, std::move(kh));
+       timeout = connect_timeout_sec, kh = std::move(known_hosts_file),
+       hops = std::move(jump_chain)](std::stop_token st) mutable {
+        worker_main(st, std::move(term), cols, rows, timeout, std::move(kh),
+                    std::move(hops));
       });
 }
 
@@ -109,6 +111,14 @@ void SshSession::sftp_list_dir(std::string remote_path) {
   enqueue_sftp(std::move(t));
 }
 
+void SshSession::sftp_set_jump_target(std::string target) {
+  sftp_cancel_.store(true, std::memory_order_release);
+  SftpTask t;
+  t.op = SftpTask::Op::SetJumpTarget;
+  t.path1 = std::move(target);
+  enqueue_sftp(std::move(t));
+}
+
 void SshSession::sftp_close() {
   sftp_cancel_.store(true, std::memory_order_release);
   SftpTask t;
@@ -122,6 +132,26 @@ void SshSession::sftp_download(std::string remote_path, std::wstring local_wpath
   t.op = SftpTask::Op::Download;
   t.path1 = std::move(remote_path);
   t.local_wpath = std::move(local_wpath);
+  enqueue_sftp(std::move(t));
+}
+
+void SshSession::sftp_download_dir(std::string remote_dir, std::wstring local_dest_dir) {
+  sftp_cancel_.store(false, std::memory_order_release);
+  SftpTask t;
+  t.op = SftpTask::Op::DownloadDir;
+  t.path1 = std::move(remote_dir);
+  t.local_wpath = std::move(local_dest_dir);
+  enqueue_sftp(std::move(t));
+}
+
+void SshSession::sftp_download_dir_as_tar(
+    std::string remote_dir, std::string archive_root_name, std::wstring local_tar_wpath) {
+  sftp_cancel_.store(false, std::memory_order_release);
+  SftpTask t;
+  t.op = SftpTask::Op::DownloadDirTar;
+  t.path1 = std::move(remote_dir);
+  t.path2 = std::move(archive_root_name);
+  t.local_wpath = std::move(local_tar_wpath);
   enqueue_sftp(std::move(t));
 }
 
@@ -187,13 +217,14 @@ void SshSession::push_rx_blocking(std::span<const uint8_t> data,
   }
 }
 
-bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
+bool SshSession::authenticate(ssh::SshTransport &transport,
+                              const SshProfile &prof, std::stop_token st,
                               std::string &err_out) {
   if (!transport.request_userauth(st, err_out)) {
     return false;
   }
 
-  std::string username = profile_.username;
+  std::string username = prof.username;
   if (username.empty()) {
     wchar_t user_buf[256]{};
     DWORD len = 256;
@@ -220,9 +251,9 @@ bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
       auto loaded = crypto::load_ssh_private_key_file(key_file);
 
       if (loaded.status == crypto::KeyLoadStatus::NeedPassphrase) {
-        if (!profile_.id.empty()) {
+        if (!prof.id.empty()) {
           if (auto saved = CredentialStore::load_secret(
-                  profile_.id, SecretKind::KeyPassphrase)) {
+                  prof.id, SecretKind::KeyPassphrase)) {
             loaded = crypto::load_ssh_private_key_file(key_file, saved->view());
           }
         }
@@ -233,14 +264,14 @@ bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
         bool remember = false;
         auto prompted = callbacks_.on_secret_prompt(
             "SSH Key Passphrase", "Enter passphrase for key:\n" + key_file,
-            !profile_.id.empty(), remember);
+            !prof.id.empty(), remember);
         if (prompted.has_value()) {
           loaded =
               crypto::load_ssh_private_key_file(key_file, prompted->view());
           if (loaded.status == crypto::KeyLoadStatus::Ok && remember &&
-              !profile_.id.empty()) {
+              !prof.id.empty()) {
             (void)CredentialStore::save_secret(
-                profile_.id, SecretKind::KeyPassphrase, username, *prompted);
+                prof.id, SecretKind::KeyPassphrase, username, *prompted);
           }
         }
       }
@@ -264,13 +295,12 @@ bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
   // 2. If user explicitly configured a key file path in Auto/PublicKey mode,
   // try it FIRST!
   std::string last_key_err;
-  if ((profile_.auth_method == AuthMethod::PublicKey ||
-       (profile_.auth_method == AuthMethod::Auto &&
-        !profile_.key_path.empty())) &&
+  if ((prof.auth_method == AuthMethod::PublicKey ||
+       (prof.auth_method == AuthMethod::Auto && !prof.key_path.empty())) &&
       allow_pk) {
     std::vector<std::string> candidates;
-    if (!profile_.key_path.empty()) {
-      candidates.push_back(profile_.key_path);
+    if (!prof.key_path.empty()) {
+      candidates.push_back(prof.key_path);
     } else {
       candidates = default_key_candidates();
     }
@@ -279,7 +309,7 @@ bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
     if (!err_out.empty())
       return false;
 
-    if (profile_.auth_method == AuthMethod::PublicKey) {
+    if (prof.auth_method == AuthMethod::PublicKey) {
       err_out = last_key_err.empty()
                     ? "Public key authentication failed (no valid key found)."
                     : last_key_err;
@@ -288,8 +318,8 @@ bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
   }
 
   // 3. Try native Windows OpenSSH Agent (\\.\pipe\openssh-ssh-agent) & PuTTY Pageant
-  if ((profile_.auth_method == AuthMethod::Auto ||
-       profile_.auth_method == AuthMethod::Agent) &&
+  if ((prof.auth_method == AuthMethod::Auto ||
+       prof.auth_method == AuthMethod::Agent) &&
       allow_pk) {
     crypto::WindowsSshAgent agent;
     const bool connected = agent.connect();
@@ -306,7 +336,7 @@ bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
           return false;
       }
     }
-    if (profile_.auth_method == AuthMethod::Agent) {
+    if (prof.auth_method == AuthMethod::Agent) {
       if (!connected) {
         err_out = "No SSH agent detected (start Windows ssh-agent or PuTTY Pageant).";
       } else if (tried_keys == 0) {
@@ -321,7 +351,7 @@ bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
 
   // 4. In Auto mode without an explicit key_path, try default ~/.ssh keys
   // (Ed25519 / ECDSA / RSA)
-  if (profile_.auth_method == AuthMethod::Auto && profile_.key_path.empty() &&
+  if (prof.auth_method == AuthMethod::Auto && prof.key_path.empty() &&
       allow_pk) {
     if (try_key_files(default_key_candidates(), last_key_err))
       return true;
@@ -329,7 +359,7 @@ bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
       return false;
   }
 
-  // 4. Password / Keyboard-Interactive
+  // 5. Password / Keyboard-Interactive
   auto try_password = [&](const SecureString &pw) -> bool {
     if (allow_pw) {
       err_out.clear();
@@ -368,9 +398,9 @@ bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
   };
 
   if (allow_pw || allow_ki) {
-    if (!profile_.id.empty()) {
+    if (!prof.id.empty()) {
       if (auto saved_pw =
-              CredentialStore::load_secret(profile_.id, SecretKind::Password)) {
+              CredentialStore::load_secret(prof.id, SecretKind::Password)) {
         if (try_password(*saved_pw))
           return true;
         if (!err_out.empty())
@@ -382,18 +412,18 @@ bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
       if (!callbacks_.on_secret_prompt)
         break;
       bool remember = false;
-      std::string msg = "Password for " + username + "@" + profile_.host;
+      std::string msg = "Password for " + username + "@" + prof.host;
       if (attempt > 0)
         msg += " (authentication failed, try again)";
       auto pw = callbacks_.on_secret_prompt("SSH Authentication", msg,
-                                            !profile_.id.empty(), remember);
+                                            !prof.id.empty(), remember);
       if (!pw.has_value()) {
         err_out = "Authentication cancelled by user.";
         return false;
       }
       if (try_password(*pw)) {
-        if (remember && !profile_.id.empty()) {
-          (void)CredentialStore::save_secret(profile_.id, SecretKind::Password,
+        if (remember && !prof.id.empty()) {
+          (void)CredentialStore::save_secret(prof.id, SecretKind::Password,
                                              username, *pw);
         }
         return true;
@@ -410,44 +440,41 @@ bool SshSession::authenticate(ssh::SshTransport &transport, std::stop_token st,
   return false;
 }
 
-void SshSession::worker_main(std::stop_token st, std::string term_type,
-                             int init_cols, int init_rows,
-                             int connect_timeout_sec,
-                             std::string known_hosts_file) {
-  set_state(SessionState::Connecting, "Connecting to " + profile_.host + "...");
+bool SshSession::connect_verify_and_auth(
+    ssh::SshTransport &transport, ssh::SshTransport *via_jump,
+    const SshProfile &prof, int connect_timeout_sec,
+    const std::string &known_hosts_file, std::string_view role_prefix,
+    std::stop_token st, std::string &err_out) {
+  const std::string prefix(role_prefix);
+  set_state(SessionState::Connecting,
+            prefix + "Connecting to " + prof.host + "...");
 
-  // Declared before transport so it outlives any agent-forwarding callback on transport.
-  crypto::WindowsSshAgent forward_agent;
-  ssh::SshTransport transport;
-  std::string err;
-  if (!transport.connect_and_handshake(profile_.host, profile_.port,
-                                       connect_timeout_sec, st, err)) {
-    set_state(st.stop_requested() ? SessionState::Disconnected
-                                  : SessionState::Error,
-              err);
-    return;
+  const bool handshook =
+      via_jump ? transport.connect_and_handshake_via_jump(
+                     *via_jump, prof.host, prof.port, connect_timeout_sec, st,
+                     err_out)
+               : transport.connect_and_handshake(
+                     prof.host, prof.port, connect_timeout_sec, st, err_out);
+  if (!handshook) {
+    return false;
   }
 
   if (st.stop_requested()) {
-    transport.close();
-    set_state(SessionState::Disconnected, "Cancelled");
-    return;
+    err_out = "Cancelled";
+    return false;
   }
 
-  // Strict host key verification BEFORE sending any credentials!
   bool prompted_host_key = false;
   std::vector<uint8_t> verified_host_key_blob = transport.server_host_key_blob();
-  if (profile_.strict_host_key) {
+  if (prof.strict_host_key) {
     const std::filesystem::path kh_path = utf8_to_wide(known_hosts_file);
     const HostKeyInfo hk = KnownHosts::inspect_server_key(
-        kh_path, profile_.host, profile_.port, transport.server_host_key_type(),
+        kh_path, prof.host, prof.port, transport.server_host_key_type(),
         transport.server_host_key_blob());
 
     if (hk.status == HostKeyStatus::Error) {
-      transport.close();
-      set_state(SessionState::Error,
-                "Host key check error: " + hk.error_message);
-      return;
+      err_out = "Host key check error: " + hk.error_message;
+      return false;
     }
     if (hk.status != HostKeyStatus::Known) {
       prompted_host_key = true;
@@ -456,17 +483,15 @@ void SshSession::worker_main(std::stop_token st, std::string term_type,
         trusted = callbacks_.on_verify_host_key(hk);
       }
       if (!trusted) {
-        transport.close();
-        set_state(SessionState::Error,
-                  hk.status == HostKeyStatus::Changed
+        err_out = hk.status == HostKeyStatus::Changed
                       ? "Connection aborted: host key mismatch (possible MITM)."
-                      : "Connection aborted: untrusted host key.");
-        return;
+                      : "Connection aborted: untrusted host key.";
+        return false;
       }
       if (hk.status == HostKeyStatus::Unknown ||
           hk.status == HostKeyStatus::FoundOther) {
         std::string save_err;
-        (void)KnownHosts::trust_and_save(kh_path, profile_.host, profile_.port,
+        (void)KnownHosts::trust_and_save(kh_path, prof.host, prof.port,
                                          transport.server_host_key_type(),
                                          transport.server_host_key_blob(),
                                          save_err);
@@ -474,37 +499,77 @@ void SshSession::worker_main(std::stop_token st, std::string term_type,
     }
   }
 
-  set_state(SessionState::Authenticating, "Authenticating...");
-  bool authed = authenticate(transport, st, err);
+  set_state(SessionState::Authenticating,
+            prefix + "Authenticating " + prof.host + "...");
+  bool authed = authenticate(transport, prof, st, err_out);
 
-  // If the server closed or timed out while the user was inspecting the Host Key prompt
-  // (e.g. short sshd LoginGraceTime), transparently reconnect once and strictly re-verify
-  // that the server presents the exact same host key blob before authenticating!
   if (!authed && prompted_host_key && !st.stop_requested()) {
     const bool transport_dropped =
-        err.find("closed connection") != std::string::npos ||
-        err.find("Server disconnected") != std::string::npos ||
-        err.find("Timed out") != std::string::npos ||
-        err.find("Socket ") != std::string::npos;
+        err_out.find("closed connection") != std::string::npos ||
+        err_out.find("closed tunneled") != std::string::npos ||
+        err_out.find("Server disconnected") != std::string::npos ||
+        err_out.find("Timed out") != std::string::npos ||
+        err_out.find("Socket ") != std::string::npos;
     if (transport_dropped) {
-      set_state(SessionState::Connecting, "Reconnecting after host key approval...");
-      err.clear();
-      if (transport.connect_and_handshake(profile_.host, profile_.port,
-                                          connect_timeout_sec, st, err)) {
+      set_state(SessionState::Connecting,
+                prefix + "Reconnecting after host key approval...");
+      err_out.clear();
+      const bool rehandshook =
+          via_jump ? transport.connect_and_handshake_via_jump(
+                         *via_jump, prof.host, prof.port, connect_timeout_sec,
+                         st, err_out)
+                   : transport.connect_and_handshake(
+                         prof.host, prof.port, connect_timeout_sec, st, err_out);
+      if (rehandshook) {
         if (!crypto::constant_time_equal(transport.server_host_key_blob(),
                                          verified_host_key_blob)) {
-          transport.close();
-          set_state(SessionState::Error,
-                    "Connection aborted: host key changed on reconnect (possible MITM).");
-          return;
+          err_out = "Connection aborted: host key changed on reconnect (possible MITM).";
+          return false;
         }
-        set_state(SessionState::Authenticating, "Authenticating...");
-        authed = authenticate(transport, st, err);
+        set_state(SessionState::Authenticating,
+                  prefix + "Authenticating " + prof.host + "...");
+        authed = authenticate(transport, prof, st, err_out);
       }
     }
   }
+  return authed;
+}
 
-  if (!authed) {
+void SshSession::worker_main(std::stop_token st, std::string term_type,
+                             int init_cols, int init_rows,
+                             int connect_timeout_sec,
+                             std::string known_hosts_file,
+                             std::vector<SshProfile> jump_chain) {
+  // Declared before transports so forward_agent outlives all callbacks, and hop_transports
+  // outlives the final target transport (closing tunnels cleanly inner-to-outer).
+  crypto::WindowsSshAgent forward_agent;
+  std::vector<std::unique_ptr<ssh::SshTransport>> hop_transports;
+  ssh::SshTransport transport;
+  std::string err;
+
+  ssh::SshTransport *prev_hop = nullptr;
+  for (size_t i = 0; i < jump_chain.size(); ++i) {
+    auto hop_tr = std::make_unique<ssh::SshTransport>();
+    const std::string role =
+        "[Jump " + std::to_string(i + 1) + "/" + std::to_string(jump_chain.size()) + "] ";
+    if (!connect_verify_and_auth(*hop_tr, prev_hop, jump_chain[i],
+                                 connect_timeout_sec, known_hosts_file, role,
+                                 st, err)) {
+      hop_tr->close();
+      set_state(st.stop_requested() ? SessionState::Disconnected
+                                    : SessionState::Error,
+                role + err);
+      return;
+    }
+    prev_hop = hop_tr.get();
+    hop_transports.push_back(std::move(hop_tr));
+  }
+
+  const std::string target_role =
+      jump_chain.empty() ? std::string{} : std::string("[Target] ");
+  if (!connect_verify_and_auth(transport, prev_hop, profile_,
+                               connect_timeout_sec, known_hosts_file,
+                               target_role, st, err)) {
     transport.close();
     set_state(st.stop_requested() ? SessionState::Disconnected
                                   : SessionState::Error,
@@ -512,14 +577,17 @@ void SshSession::worker_main(std::stop_token st, std::string term_type,
     return;
   }
 
+  // Always wire the read-only local agent handler so both opt-in shell agent forwarding
+  // AND explicit live SFTP jump hops can authenticate seamlessly with Pageant / ssh-agent.
+  // (transport.agent_forwarding_enabled_ remains FALSE unless profile_.forward_agent is true
+  // or the user explicitly initiates a jumped SFTP hop!)
   if (profile_.forward_agent) {
-    // Non-fatal if no agent is running yet; forward_request() dynamically re-probes agents mid-session.
     (void)forward_agent.connect();
-    transport.set_agent_forward_handler(
-        [&forward_agent](std::span<const uint8_t> req, std::vector<uint8_t> &resp) {
-          forward_agent.forward_request(req, resp);
-        });
   }
+  transport.set_agent_forward_handler(
+      [&forward_agent](std::span<const uint8_t> req, std::vector<uint8_t> &resp) {
+        forward_agent.forward_request(req, resp);
+      });
 
   if (!transport.open_shell(term_type, init_cols, init_rows, st, err,
                             profile_.forward_agent)) {
@@ -535,6 +603,7 @@ void SshSession::worker_main(std::stop_token st, std::string term_type,
   auto last_keepalive = std::chrono::steady_clock::now();
 
   ssh::SftpClient sftp;
+  sftp.set_direct_identity(profile_.host, profile_.username);
   std::string current_sftp_dir;
 
   auto on_rx = [&](std::span<const uint8_t> bytes) {
@@ -544,7 +613,7 @@ void SshSession::worker_main(std::stop_token st, std::string term_type,
     sftp.feed_rx(bytes);
   };
 
-  auto refresh_dir = [&](std::string_view target_dir) {
+  auto refresh_dir = [&](std::string_view target_dir) -> bool {
     std::string sftp_err;
     std::string resolved;
     if (!sftp.realpath(transport, on_rx, target_dir.empty() ? "." : target_dir, resolved, st, sftp_err)) {
@@ -552,7 +621,7 @@ void SshSession::worker_main(std::stop_token st, std::string term_type,
       ev.kind = SftpEvent::Kind::Error;
       ev.message = sftp_err;
       emit_sftp(std::move(ev));
-      return;
+      return false;
     }
     std::vector<ssh::SftpEntry> entries;
     if (!sftp.list_dir(transport, on_rx, resolved, entries, st, sftp_err)) {
@@ -560,14 +629,16 @@ void SshSession::worker_main(std::stop_token st, std::string term_type,
       ev.kind = SftpEvent::Kind::Error;
       ev.message = sftp_err;
       emit_sftp(std::move(ev));
-      return;
+      return false;
     }
     current_sftp_dir = resolved;
     SftpEvent ev;
     ev.kind = SftpEvent::Kind::DirListing;
     ev.path = resolved;
+    ev.jump_target = sftp.jump_target();
     ev.entries = std::move(entries);
     emit_sftp(std::move(ev));
+    return true;
   };
 
   while (!st.stop_requested() && transport.is_connected()) {
@@ -612,8 +683,34 @@ void SshSession::worker_main(std::stop_token st, std::string term_type,
       case SftpTask::Op::ListDir:
         refresh_dir(sftp_task->path1);
         break;
+      case SftpTask::Op::SetJumpTarget: {
+        sftp_cancel_.store(false, std::memory_order_release);
+        sftp.set_jump_target(transport, sftp_task->path1);
+        if (sftp_task->path1.empty() && !profile_.forward_agent) {
+          transport.set_agent_forwarding_enabled(false);
+        }
+        current_sftp_dir.clear();
+        if (refresh_dir(".")) {
+          SftpEvent st_ev;
+          st_ev.kind = SftpEvent::Kind::Status;
+          if (sftp.jump_target().empty()) {
+            st_ev.message = "Returned to direct host";
+          } else if (sftp.used_sudo()) {
+            st_ev.message = "Switched to " + sftp.jump_target() + " (via sudo)";
+          } else {
+            st_ev.message = "Hopped to " + sftp.jump_target();
+          }
+          emit_sftp(std::move(st_ev));
+        }
+        break;
+      }
       case SftpTask::Op::Close:
+        // Close the remote SFTP channel while hidden, but preserve jump_target_ so
+        // reopening the SFTP drawer stays on the exact same jumped host / sudo user!
         sftp.close(transport);
+        if (!profile_.forward_agent) {
+          transport.set_agent_forwarding_enabled(false);
+        }
         current_sftp_dir.clear();
         {
           SftpEvent ev;
@@ -703,6 +800,79 @@ void SshSession::worker_main(std::stop_token st, std::string term_type,
         }
         break;
       }
+      case SftpTask::Op::DownloadDir: {
+        sftp_cancel_.store(false, std::memory_order_release);
+        auto last_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        const std::string dname = [&]() {
+          const size_t sl = sftp_task->path1.rfind('/');
+          return sl == std::string::npos ? sftp_task->path1 : sftp_task->path1.substr(sl + 1);
+        }();
+        auto prog = [&](uint64_t done, uint64_t total) {
+          const auto now = std::chrono::steady_clock::now();
+          if (done < total && std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit).count() < 40) {
+            return;
+          }
+          last_emit = now;
+          SftpEvent ev;
+          ev.kind = SftpEvent::Kind::TransferProgress;
+          ev.path = dname + "/";
+          ev.bytes_done = done;
+          ev.bytes_total = total;
+          ev.is_upload = false;
+          emit_sftp(std::move(ev));
+        };
+        size_t file_count = 0;
+        if (sftp.download_dir(transport, on_rx, sftp_task->path1, sftp_task->local_wpath, prog, sftp_cancel_, st, sftp_err, &file_count)) {
+          SftpEvent ev;
+          ev.kind = SftpEvent::Kind::TransferDone;
+          ev.path = dname;
+          ev.message = "Downloaded " + dname + "/ (" + std::to_string(file_count) +
+                       (file_count == 1 ? " file)" : " files)");
+          ev.is_upload = false;
+          emit_sftp(std::move(ev));
+        } else {
+          SftpEvent ev;
+          ev.kind = SftpEvent::Kind::Error;
+          ev.message = sftp_err;
+          emit_sftp(std::move(ev));
+        }
+        break;
+      }
+      case SftpTask::Op::DownloadDirTar: {
+        sftp_cancel_.store(false, std::memory_order_release);
+        auto last_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        const std::string tname = sftp_task->path2.empty() ? "archive.tar" : (sftp_task->path2 + ".tar");
+        auto prog = [&](uint64_t done, uint64_t total) {
+          const auto now = std::chrono::steady_clock::now();
+          if (done < total && std::chrono::duration_cast<std::chrono::milliseconds>(now - last_emit).count() < 40) {
+            return;
+          }
+          last_emit = now;
+          SftpEvent ev;
+          ev.kind = SftpEvent::Kind::TransferProgress;
+          ev.path = tname;
+          ev.bytes_done = done;
+          ev.bytes_total = total;
+          ev.is_upload = false;
+          emit_sftp(std::move(ev));
+        };
+        size_t file_count = 0;
+        if (sftp.download_dir_as_tar(transport, on_rx, sftp_task->path1, sftp_task->path2, sftp_task->local_wpath, prog, sftp_cancel_, st, sftp_err, &file_count)) {
+          SftpEvent ev;
+          ev.kind = SftpEvent::Kind::TransferDone;
+          ev.path = tname;
+          ev.message = "Saved " + tname + " (" + std::to_string(file_count) +
+                       (file_count == 1 ? " file)" : " files)");
+          ev.is_upload = false;
+          emit_sftp(std::move(ev));
+        } else {
+          SftpEvent ev;
+          ev.kind = SftpEvent::Kind::Error;
+          ev.message = sftp_err;
+          emit_sftp(std::move(ev));
+        }
+        break;
+      }
       case SftpTask::Op::Upload: {
         sftp_cancel_.store(false, std::memory_order_release);
         auto last_emit = std::chrono::steady_clock::now() - std::chrono::seconds(1);
@@ -761,6 +931,10 @@ void SshSession::worker_main(std::stop_token st, std::string term_type,
 
   transport.send_disconnect_graceful();
   transport.close();
+  for (auto it = hop_transports.rbegin(); it != hop_transports.rend(); ++it) {
+    (*it)->send_disconnect_graceful();
+    (*it)->close();
+  }
 
   if (st.stop_requested()) {
     set_state(SessionState::Disconnected, "Closed");

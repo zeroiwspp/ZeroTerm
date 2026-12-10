@@ -122,9 +122,12 @@ public:
     [[nodiscard]] int scrollback_count() const noexcept { return sb_count_; }
 
     // Selection
+    [[nodiscard]] int view_row_to_abs_line(int view_row) const noexcept;
     void clear_selection();
     void start_selection(int view_row, int col);
+    void start_selection_abs(int abs_line, int col);
     void update_selection(int view_row, int col);
+    void extend_selection(int view_row, int col);
     void select_word_at(int view_row, int col);
     void select_line_at(int view_row);
     [[nodiscard]] bool is_cell_selected(int view_row, int col) const noexcept;

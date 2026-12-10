@@ -15,8 +15,9 @@ ZT_TEST(config_toml_parser_and_app_config) {
 [window]
 cols = 132
 rows = 40
-backdrop = "acrylic"
-opacity = 0.90
+backdrop = "mica_alt"
+opacity = 0.75
+transparent_background = true
 
 [font]
 family = "JetBrains Mono"
@@ -41,12 +42,15 @@ copy = "Ctrl+Shift+C"
 )";
 
     std::string err;
-    const auto cfg = zt::ConfigManager::load_from_string(sample, &err);
+    auto cfg = zt::ConfigManager::load_from_string(sample, &err);
     ZT_ASSERT(err.empty());
     ZT_ASSERT(!cfg.allow_osc52_clipboard); // Off by default for security
+    ZT_ASSERT(cfg.scroll_on_paste);        // On by default for smooth UX
+    cfg.scroll_on_paste = false;           // Verify roundtrip of explicit false
     ZT_ASSERT_EQ(cfg.cols, 132);
     ZT_ASSERT_EQ(cfg.rows, 40);
-    ZT_ASSERT_EQ(cfg.backdrop, zt::BackdropStyle::Acrylic);
+    ZT_ASSERT_EQ(cfg.backdrop, zt::BackdropStyle::MicaAlt);
+    ZT_ASSERT(cfg.transparent_background);
     ZT_ASSERT_EQ(cfg.font_family, "JetBrains Mono");
     ZT_ASSERT_EQ(cfg.colors.background.r, 0x11);
     ZT_ASSERT_EQ(cfg.colors.background.g, 0x22);
@@ -62,10 +66,12 @@ copy = "Ctrl+Shift+C"
     const auto cfg2 = zt::ConfigManager::load_from_file(cfg_tmp, &err);
     ZT_ASSERT(err.empty());
     ZT_ASSERT_EQ(cfg2.cols, 132);
-    ZT_ASSERT_EQ(cfg2.backdrop, zt::BackdropStyle::Acrylic);
+    ZT_ASSERT_EQ(cfg2.backdrop, zt::BackdropStyle::MicaAlt);
+    ZT_ASSERT(cfg2.transparent_background);
     ZT_ASSERT_EQ(cfg2.font_family, "JetBrains Mono");
     ZT_ASSERT_EQ(cfg2.background_image, "C:\\Wallpapers\\dark.png");
     ZT_ASSERT_EQ(cfg2.background_fit, zt::BackgroundFit::Contain);
+    ZT_ASSERT(!cfg2.scroll_on_paste);
     ZT_ASSERT_EQ(cfg2.colors.background.r, 0x11);
     std::filesystem::remove(cfg_tmp, ec);
 }
@@ -88,6 +94,7 @@ ZT_TEST(config_profile_store_never_persists_secrets_to_disk) {
         p.auth_method = zt::AuthMethod::Password;
         p.group = "Staging";
         p.forward_agent = true;
+        p.jump_host = "bastion-id-123";
 
         zt::SecureString pw("SuperSecretNeverWriteToToml!");
         const auto& saved = store.upsert(std::move(p), std::make_optional(pw.clone()), std::nullopt);
@@ -117,6 +124,7 @@ ZT_TEST(config_profile_store_never_persists_secrets_to_disk) {
         ZT_ASSERT_EQ(reloaded.profiles()[0].host, "10.0.0.42");
         ZT_ASSERT_EQ(reloaded.profiles()[0].port, 2222);
         ZT_ASSERT(reloaded.profiles()[0].forward_agent);
+        ZT_ASSERT_EQ(reloaded.profiles()[0].jump_host, std::string("bastion-id-123"));
         ZT_ASSERT_EQ(reloaded.profiles()[0].has_saved_password, cred_store_available);
         ZT_ASSERT(reloaded.remove(created_id));
     }
@@ -218,6 +226,58 @@ ZT_TEST(config_session_store_roundtrip_and_smart_startup) {
         ZT_ASSERT(reloaded.startup_auto_session() != nullptr);
         ZT_ASSERT_EQ(reloaded.startup_auto_session()->id, id2);
     }
+
+    std::filesystem::remove(tmp, ec);
+}
+
+ZT_TEST(config_profile_store_proxyjump_chain_and_cycle_guard) {
+    const auto tmp = std::filesystem::temp_directory_path() / L"zeroterm_test_jump.toml";
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+
+    zt::ProfileStore store(tmp);
+    zt::SshProfile hop1;
+    hop1.id = "hop-1";
+    hop1.name = "Bastion1";
+    hop1.host = "10.0.0.1";
+    hop1.username = "ops";
+    store.upsert(hop1);
+
+    zt::SshProfile hop2;
+    hop2.id = "hop-2";
+    hop2.name = "Bastion2";
+    hop2.host = "10.0.1.1";
+    hop2.jump_host = "hop-1";
+    store.upsert(hop2);
+
+    zt::SshProfile target;
+    target.id = "target-1";
+    target.name = "ProdDB";
+    target.host = "10.0.2.5";
+    target.jump_host = "hop-2";
+    store.upsert(target);
+
+    // Multi-hop resolution returns outer-to-inner: [Bastion1, Bastion2]
+    auto chain = store.resolve_jump_chain(target);
+    ZT_ASSERT_EQ(chain.size(), size_t{2});
+    ZT_ASSERT_EQ(chain[0].host, std::string("10.0.0.1"));
+    ZT_ASSERT_EQ(chain[1].host, std::string("10.0.1.1"));
+
+    // Inline user@host:port jump_host spec
+    zt::SshProfile inline_target;
+    inline_target.host = "192.168.10.20";
+    inline_target.jump_host = "admin@gw.example.com:2222";
+    auto chain2 = store.resolve_jump_chain(inline_target);
+    ZT_ASSERT_EQ(chain2.size(), size_t{1});
+    ZT_ASSERT_EQ(chain2[0].username, std::string("admin"));
+    ZT_ASSERT_EQ(chain2[0].host, std::string("gw.example.com"));
+    ZT_ASSERT_EQ(chain2[0].port, uint16_t{2222});
+
+    // Cycle guard: A -> B -> A must terminate cleanly without infinite loop
+    hop1.jump_host = "hop-2";
+    store.upsert(hop1);
+    auto cyclic = store.resolve_jump_chain(target);
+    ZT_ASSERT_EQ(cyclic.size(), size_t{2});
 
     std::filesystem::remove(tmp, ec);
 }

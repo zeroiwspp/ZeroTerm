@@ -220,6 +220,7 @@ bool SessionStore::load(std::string* error_out) {
                     p.keepalive_sec = static_cast<int>(std::clamp<int64_t>(toml::find_int(*tbl, "keepalive_sec").value_or(30), 0, 600));
                     p.strict_host_key = toml::find_bool(*tbl, "strict_host_key").value_or(true);
                     p.forward_agent = toml::find_bool(*tbl, "forward_agent").value_or(false);
+                    p.jump_host = std::string(toml::find_string(*tbl, "jump_host").value_or(""));
                     if (p.name.empty()) p.name = p.host;
                     node.pane.profile = std::move(p);
                     node.pane.sftp_open = toml::find_bool(*tbl, "sftp_open").value_or(false);
@@ -303,6 +304,7 @@ bool SessionStore::save(std::string* error_out) const {
                             out << "keepalive_sec = " << p.keepalive_sec << "\n";
                             out << "strict_host_key = " << (p.strict_host_key ? "true" : "false") << "\n";
                             if (p.forward_agent) out << "forward_agent = true\n";
+                            if (!p.jump_host.empty()) out << "jump_host = " << toml::quote_string(p.jump_host) << "\n";
                             if (n.pane.sftp_open) {
                                 out << "sftp_open = true\n";
                                 if (!n.pane.sftp_path.empty()) {

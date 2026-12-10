@@ -60,6 +60,7 @@ public:
     void open_new_profile_editor();
     void set_toast(std::string msg);
     void set_startup_chooser(bool v) noexcept { startup_chooser_ = v; }
+    [[nodiscard]] bool needs_animation_tick() const noexcept { return !toast_msg_.empty(); }
 
     void render(
         ID2D1RenderTarget* rt,
@@ -101,6 +102,7 @@ private:
         EditorSave,
         EditorSaveAndConnect,
         EditorCycleAuth,
+        EditorCycleJumpHost,
         EditorToggleStrict,
         EditorToggleForwardAgent,
         DropdownOption,
@@ -136,6 +138,7 @@ private:
         NumFontSize,
         NumLineHeight,
         NumPadding,
+        NumWinOpacity,
         NumScrollback,
         NumKeepalive,
         NumTimeout,
@@ -197,6 +200,7 @@ private:
         float& y,
         float w,
         const AppConfig& config,
+        const ProfileStore& profiles,
         bool caret_on);
 
     void draw_appearance_page(
@@ -274,7 +278,7 @@ private:
         ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const SettingsFonts& fonts,
         D2D1_RECT_F bounds, const AppConfig& cfg);
 
-    void open_dropdown_for(int dropdown_id, D2D1_RECT_F anchor, const AppConfig& config);
+    void open_dropdown_for(int dropdown_id, D2D1_RECT_F anchor, const AppConfig& config, const ProfileStore* profiles = nullptr);
     void apply_dropdown_selection(int dropdown_id, int option_idx, AppConfig& config, const SettingsCallbacks& cb);
 
     struct OpenDropdown {
@@ -283,6 +287,7 @@ private:
         D2D1_RECT_F anchor{};
         int selected_index = 0;
         std::vector<std::wstring> options;
+        std::vector<std::string> str_values;
     };
 
     static bool is_numeric_input(InputId id) noexcept;
@@ -294,6 +299,8 @@ private:
     void begin_edit_profile(const SshProfile& p);
     void clear_editor();
     bool commit_editor(ProfileStore& profiles, SshProfile* saved_out = nullptr);
+    void clear_toast() noexcept { toast_msg_.clear(); toast_set_tick_ = 0; }
+    [[nodiscard]] float current_toast_alpha() noexcept;
 
     SettingsCategory category_ = SettingsCategory::Profiles;
     float scroll_y_ = 0.0f;
@@ -315,9 +322,11 @@ private:
     std::string ed_group_;
     bool ed_strict_ = true;
     bool ed_forward_agent_ = false;
+    std::string ed_jump_host_;
     bool ed_has_saved_secret_ = false;
     SecureString ed_secret_;
     std::string toast_msg_;
+    uint64_t toast_set_tick_ = 0;
     std::string session_name_input_;
     bool startup_chooser_ = false;
     std::string num_edit_buf_;

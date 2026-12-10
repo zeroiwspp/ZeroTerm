@@ -83,6 +83,7 @@ bool ProfileStore::load(std::string* error_out) {
             p.keepalive_sec = static_cast<int>(std::clamp<int64_t>(toml::find_int(*tbl, "keepalive_sec").value_or(30), 0, 600));
             p.strict_host_key = toml::find_bool(*tbl, "strict_host_key").value_or(true);
             p.forward_agent = toml::find_bool(*tbl, "forward_agent").value_or(false);
+            p.jump_host = std::string(toml::find_string(*tbl, "jump_host").value_or(""));
 
             if (!p.host.empty()) {
                 if (p.name.empty()) p.name = p.host;
@@ -124,6 +125,7 @@ bool ProfileStore::save(std::string* error_out) const {
             out << "keepalive_sec = " << p.keepalive_sec << "\n";
             out << "strict_host_key = " << (p.strict_host_key ? "true" : "false") << "\n";
             if (p.forward_agent) out << "forward_agent = true\n";
+            if (!p.jump_host.empty()) out << "jump_host = " << toml::quote_string(p.jump_host) << "\n";
             out << "\n";
             // Deliberately NEVER writes passwords or passphrases to TOML!
         }
@@ -153,6 +155,73 @@ const SshProfile* ProfileStore::find_by_name(std::string_view name) const noexce
         if (p.name == name) return &p;
     }
     return nullptr;
+}
+
+std::vector<SshProfile> ProfileStore::resolve_jump_chain(
+    const SshProfile& target,
+    bool enforce_strict_host_key) const {
+    std::vector<SshProfile> rev_hops;
+    std::vector<std::string> visited;
+    if (!target.id.empty()) visited.push_back(target.id);
+    if (!target.name.empty()) visited.push_back(target.name);
+
+    auto already_visited = [&](std::string_view key) {
+        if (key.empty()) return false;
+        return std::find(visited.begin(), visited.end(), key) != visited.end();
+    };
+
+    std::string cur_jump = target.jump_host;
+    for (int depth = 0; depth < 5 && !cur_jump.empty(); ++depth) {
+        if (already_visited(cur_jump)) break;
+        visited.push_back(cur_jump);
+
+        if (const SshProfile* found = find_by_id(cur_jump)) {
+            if (already_visited(found->name) && !found->name.empty() && found->name != cur_jump) break;
+            SshProfile hop = *found;
+            if (enforce_strict_host_key) hop.strict_host_key = true;
+            if (!hop.name.empty()) visited.push_back(hop.name);
+            cur_jump = hop.jump_host;
+            rev_hops.push_back(std::move(hop));
+            continue;
+        }
+        if (const SshProfile* found = find_by_name(cur_jump)) {
+            if (already_visited(found->id) && !found->id.empty() && found->id != cur_jump) break;
+            SshProfile hop = *found;
+            if (enforce_strict_host_key) hop.strict_host_key = true;
+            if (!hop.id.empty()) visited.push_back(hop.id);
+            cur_jump = hop.jump_host;
+            rev_hops.push_back(std::move(hop));
+            continue;
+        }
+
+        // Inline ProxyJump spec: [user@]host[:port]
+        SshProfile hop;
+        hop.name = cur_jump;
+        hop.auth_method = AuthMethod::Auto;
+        hop.strict_host_key = true;
+        std::string_view sv = cur_jump;
+        if (const size_t at = sv.find('@'); at != std::string_view::npos) {
+            hop.username = std::string(sv.substr(0, at));
+            sv = sv.substr(at + 1);
+        }
+        if (const size_t colon = sv.rfind(':'); colon != std::string_view::npos && sv.find(':') == colon) {
+            hop.host = std::string(sv.substr(0, colon));
+            try {
+                hop.port = static_cast<uint16_t>(std::clamp(std::stoi(std::string(sv.substr(colon + 1))), 1, 65535));
+            } catch (...) {
+                hop.port = 22;
+            }
+        } else {
+            hop.host = std::string(sv);
+        }
+        if (!hop.host.empty()) {
+            rev_hops.push_back(std::move(hop));
+        }
+        break;
+    }
+
+    std::reverse(rev_hops.begin(), rev_hops.end());
+    return rev_hops;
 }
 
 SshProfile& ProfileStore::upsert(
@@ -274,6 +343,16 @@ std::vector<SshProfile> ProfileStore::import_openssh_config() {
                     return static_cast<char>(std::tolower(c));
                 });
                 cur.forward_agent = (vlow == "yes" || vlow == "true");
+            } else if (key == "proxyjump") {
+                std::string vlow = val;
+                std::transform(vlow.begin(), vlow.end(), vlow.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (vlow != "none" && !val.empty()) {
+                    // Use first jump entry if comma-separated
+                    const size_t comma = val.find(',');
+                    cur.jump_host = (comma == std::string::npos) ? val : val.substr(0, comma);
+                }
             }
         }
     }

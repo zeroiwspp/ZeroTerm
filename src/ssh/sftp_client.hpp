@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -107,7 +108,21 @@ struct SftpEntry {
     [[nodiscard]] std::string display_owner() const;
 };
 
+struct SftpJumpTarget {
+    std::string user;
+    std::string host;
+    uint16_t port = 0;      // 0 = use bastion's default / ~/.ssh/config Port
+    std::string sudo_user;  // Optional non-interactive sudo -n -u <sudo_user>
+};
+
 // Security & path helpers (pure, unit-tested)
+[[nodiscard]] bool sftp_parse_jump_target(std::string_view spec, SftpJumpTarget& out);
+[[nodiscard]] std::string sftp_format_jump_target(const SftpJumpTarget& t);
+[[nodiscard]] std::string sftp_build_sudo_exec_cmd(std::string_view sudo_user);
+[[nodiscard]] std::optional<std::string> sftp_detect_target_from_title(
+    std::string_view title,
+    std::string_view current_host,
+    std::string_view current_user = {});
 [[nodiscard]] bool sftp_parse_longname_owner(
     std::string_view longname,
     std::string& owner_out,
@@ -119,6 +134,16 @@ struct SftpEntry {
 [[nodiscard]] std::string sftp_format_size(uint64_t bytes);
 [[nodiscard]] std::string sftp_format_mtime(uint32_t epoch_sec);
 [[nodiscard]] std::string sftp_status_description(uint32_t code, std::string_view server_msg);
+
+// Build POSIX ustar (+ PAX 'x' extended header when path > 100 bytes or size >= 8 GiB) tar header blocks.
+[[nodiscard]] std::vector<uint8_t> sftp_make_tar_header_blocks(
+    std::string_view entry_path,
+    uint64_t size,
+    uint32_t mode,
+    uint32_t mtime,
+    bool is_dir,
+    std::string_view uname = {},
+    std::string_view gname = {});
 
 // Stream-oriented RFC SFTP packet framer with strict DoS bounds.
 class SftpPacketStream {
@@ -160,6 +185,13 @@ public:
 
     [[nodiscard]] bool is_ready() const noexcept { return ready_; }
     [[nodiscard]] uint32_t negotiated_version() const noexcept { return server_version_; }
+    [[nodiscard]] const std::string& jump_target() const noexcept { return jump_target_; }
+    [[nodiscard]] bool used_sudo() const noexcept { return used_sudo_; }
+
+    void set_direct_identity(std::string host, std::string user) noexcept {
+        direct_host_ = std::move(host);
+        direct_user_ = std::move(user);
+    }
 
     void reset() noexcept {
         ready_ = false;
@@ -167,7 +199,17 @@ public:
         stream_.reset();
     }
 
-    // Open multiplexed SFTP subsystem channel and complete SSH_FXP_INIT / SSH_FXP_VERSION handshake.
+    // Set/clear the active SFTP jump target (empty = direct host; e.g. "user@hostB", "sudo:uc4", or "user@hostB!uc4").
+    // Closes any currently open SFTP channel so the next operation opens on the new target.
+    void set_jump_target(SshTransport& transport, std::string target) noexcept {
+        if (jump_target_ != target) {
+            close(transport);
+            jump_target_ = std::move(target);
+            used_sudo_ = false;
+        }
+    }
+
+    // Open multiplexed SFTP subsystem channel (or jumped ssh -s sftp channel) and complete INIT/VERSION.
     [[nodiscard]] bool init(
         SshTransport& transport,
         const std::function<void(std::span<const uint8_t>)>& on_shell_data,
@@ -244,6 +286,31 @@ public:
         std::stop_token st,
         std::string& err_out);
 
+    // Recursive folder download (preserves subfolder hierarchy; skips symlinks for safety).
+    [[nodiscard]] bool download_dir(
+        SshTransport& transport,
+        const std::function<void(std::span<const uint8_t>)>& on_shell_data,
+        std::string_view remote_dir,
+        const std::wstring& local_dest_dir,
+        const SftpProgressFn& on_progress,
+        const std::atomic<bool>& cancel_flag,
+        std::stop_token st,
+        std::string& err_out,
+        size_t* files_downloaded_out = nullptr);
+
+    // Recursive folder download directly into a POSIX ustar/PAX .tar archive (zero external deps).
+    [[nodiscard]] bool download_dir_as_tar(
+        SshTransport& transport,
+        const std::function<void(std::span<const uint8_t>)>& on_shell_data,
+        std::string_view remote_dir,
+        std::string_view archive_root_name,
+        const std::wstring& local_tar_wpath,
+        const SftpProgressFn& on_progress,
+        const std::atomic<bool>& cancel_flag,
+        std::stop_token st,
+        std::string& err_out,
+        size_t* files_archived_out = nullptr);
+
     // Streaming chunked file upload with 4-in-flight pipelining.
     [[nodiscard]] bool upload_file(
         SshTransport& transport,
@@ -275,12 +342,23 @@ private:
         std::vector<uint8_t>& pkt_out,
         int timeout_ms,
         std::stop_token st,
-        std::string& err_out);
+        std::string& err_out,
+        const std::atomic<bool>* cancel_flag = nullptr);
 
     bool expect_status_ok(
         SshTransport& transport,
         const std::function<void(std::span<const uint8_t>)>& on_shell_data,
         uint32_t expected_id,
+        std::stop_token st,
+        std::string& err_out,
+        int timeout_ms = 60000,
+        const std::atomic<bool>* cancel_flag = nullptr);
+
+    bool try_open_and_handshake(
+        SshTransport& transport,
+        const std::function<void(std::span<const uint8_t>)>& on_shell_data,
+        std::string_view exec_cmd,
+        bool request_agent_forward,
         std::stop_token st,
         std::string& err_out);
 
@@ -291,8 +369,14 @@ private:
         std::stop_token st) noexcept;
 
     bool ready_ = false;
+    bool used_sudo_ = false;
     uint32_t server_version_ = 0;
     uint32_t req_id_ = 0;
+    std::string direct_host_;
+    std::string direct_user_;
+    std::string last_ssh_host_;
+    std::string last_ssh_user_;
+    std::string jump_target_;
     SftpPacketStream stream_;
 };
 

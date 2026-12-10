@@ -602,8 +602,12 @@ void Renderer::draw_tab_bar(
     const D2D1_SIZE_F sz = target_->GetSize();
     const float cy = kTabBarHeight * 0.5f;
 
+    const bool dwm_glass = config.transparent_background && config.backdrop != BackdropStyle::None;
+    const float bar_alpha = dwm_glass ? std::clamp(config.opacity * 0.72f + 0.16f, 0.16f, 0.90f) : 1.0f;
+    const float tab_alpha = dwm_glass ? std::clamp(config.opacity * 0.65f + 0.10f, 0.10f, 0.88f) : 1.0f;
+
     // Unified integrated titlebar + tab bar background
-    brush_->SetColor(to_d2d(config.colors.tab_bar_bg));
+    brush_->SetColor(to_d2d(config.colors.tab_bar_bg, bar_alpha));
     target_->FillRectangle(D2D1::RectF(0.0f, 0.0f, sz.width, kTabBarHeight), brush_);
 
     // Subtle bottom hairline across bar (active tab morphs seamlessly over it)
@@ -649,7 +653,7 @@ void Renderer::draw_tab_bar(
 
         if (t.active) {
             // Morph active tab seamlessly into canvas below
-            brush_->SetColor(to_d2d(config.colors.background));
+            brush_->SetColor(to_d2d(config.colors.background, tab_alpha));
             target_->FillRectangle(rect, brush_);
             if (is_hovered_tab) {
                 brush_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.035f));
@@ -909,7 +913,12 @@ void Renderer::draw_welcome(const AppConfig& config) {
 void Renderer::draw_pane_header(const AppConfig& config, const PaneRenderItem& item) {
     const D2D1_RECT_F hrc = D2D1::RectF(item.rect.left, item.rect.top, item.rect.right, item.rect.top + kPaneHeaderHeight);
 
-    brush_->SetColor(to_d2d(config.colors.tab_bar_bg, item.active ? 0.98f : 0.72f));
+    const bool dwm_glass = config.transparent_background && config.backdrop != BackdropStyle::None;
+    const float hdr_alpha = dwm_glass
+        ? (item.active ? std::clamp(config.opacity * 0.78f + 0.14f, 0.25f, 0.90f)
+                       : std::clamp(config.opacity * 0.55f + 0.10f, 0.16f, 0.72f))
+        : (item.active ? 0.98f : 0.72f);
+    brush_->SetColor(to_d2d(config.colors.tab_bar_bg, hdr_alpha));
     target_->FillRectangle(hrc, brush_);
 
     if (item.active) {
@@ -1454,7 +1463,20 @@ void Renderer::render(
     if (!ensure_device_resources()) return;
 
     target_->BeginDraw();
-    target_->Clear(to_d2d(config.colors.background));
+    const bool dwm_glass = config.transparent_background && config.backdrop != BackdropStyle::None;
+    if (dwm_glass) {
+        // Clear to fully transparent premultiplied alpha so DWM Mica/Acrylic shows through,
+        // then overlay a hardware-premultiplied theme tint at config.opacity.
+        target_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        const float tint = std::clamp(config.opacity, 0.0f, 1.0f);
+        if (tint > 0.001f) {
+            const D2D1_SIZE_F sz = target_->GetSize();
+            brush_->SetColor(to_d2d(config.colors.background, tint));
+            target_->FillRectangle(D2D1::RectF(0.0f, 0.0f, sz.width, sz.height), brush_);
+        }
+    } else {
+        target_->Clear(to_d2d(config.colors.background));
+    }
 
     draw_background_image(config);
     draw_tab_bar(

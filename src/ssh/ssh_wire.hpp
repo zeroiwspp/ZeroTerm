@@ -43,6 +43,8 @@ inline constexpr uint8_t ChannelClose           = 97;
 inline constexpr uint8_t ChannelRequest         = 98;
 inline constexpr uint8_t ChannelSuccess         = 99;
 inline constexpr uint8_t ChannelFailure         = 100;
+inline constexpr uint8_t Ping                   = 192; // OpenSSH ping@openssh.com
+inline constexpr uint8_t Pong                   = 193; // OpenSSH ping@openssh.com
 } // namespace Msg
 
 class WireWriter {

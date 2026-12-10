@@ -7,6 +7,7 @@
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -23,6 +24,7 @@ constexpr UINT WM_ZT_VERIFY_HOST_KEY = WM_APP + 3;
 constexpr UINT WM_ZT_SECRET_PROMPT = WM_APP + 4;
 constexpr UINT WM_ZT_SFTP_EVENT = WM_APP + 5;
 constexpr UINT_PTR kTimerBlink = 1;
+constexpr UINT_PTR kTimerSftpAnim = 2;
 
 constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmwaWindowCornerPreference = 33;
@@ -31,6 +33,7 @@ constexpr DWORD kDwmwcpRound = 2;
 constexpr int kDwmSbtNone = 1;
 constexpr int kDwmSbtMainWindow = 2;      // Mica
 constexpr int kDwmSbtTransientWindow = 3; // Acrylic
+constexpr int kDwmSbtTabbedWindow = 4;    // Mica Alt (rich OS wallpaper)
 
 constexpr UINT IDM_TAB_DUPLICATE = 2001;
 constexpr UINT IDM_TAB_SPLIT_RIGHT = 2002;
@@ -41,6 +44,39 @@ constexpr UINT IDM_TAB_CLOSE = 2006;
 constexpr UINT IDM_NEW_POWERSHELL = 2010;
 constexpr UINT IDM_NEW_CMD = 2011;
 constexpr UINT IDM_NEW_SSH_PROFILES = 2012;
+constexpr UINT IDM_SFTP_OPEN = 2020;
+constexpr UINT IDM_SFTP_DOWNLOAD = 2021;
+constexpr UINT IDM_SFTP_DOWNLOAD_DIR = 2022;
+constexpr UINT IDM_SFTP_DOWNLOAD_TAR = 2023;
+constexpr UINT IDM_SFTP_RENAME = 2024;
+constexpr UINT IDM_SFTP_DELETE = 2025;
+
+std::optional<std::wstring> pick_local_folder(HWND owner, const wchar_t* title) {
+    IFileOpenDialog* dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
+    if (FAILED(hr) || !dlg) return std::nullopt;
+
+    DWORD opts = 0;
+    if (SUCCEEDED(dlg->GetOptions(&opts))) {
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    }
+    if (title) dlg->SetTitle(title);
+
+    std::optional<std::wstring> result;
+    if (SUCCEEDED(dlg->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                result = std::wstring(path);
+                CoTaskMemFree(path);
+            }
+            item->Release();
+        }
+    }
+    dlg->Release();
+    return result;
+}
 
 bool key_down(int vk) noexcept {
     return (GetKeyState(vk) & 0x8000) != 0;
@@ -169,14 +205,35 @@ void MainWindow::apply_dwm_backdrop() {
     DWORD corner = kDwmwcpRound;
     (void)DwmSetWindowAttribute(hwnd_, kDwmwaWindowCornerPreference, &corner, sizeof(corner));
 
+    const bool dwm_glass = config_.transparent_background && config_.backdrop != BackdropStyle::None;
+    const bool clear_layered = config_.transparent_background && config_.backdrop == BackdropStyle::None;
+
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    if (clear_layered) {
+        if ((ex & WS_EX_LAYERED) == 0) {
+            SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        }
+        const float eff = std::clamp(config_.opacity, 0.30f, 1.0f);
+        const BYTE alpha_byte = static_cast<BYTE>(std::lround(eff * 255.0f));
+        SetLayeredWindowAttributes(hwnd_, 0, alpha_byte, LWA_ALPHA);
+    } else if ((ex & WS_EX_LAYERED) != 0) {
+        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
+
     int backdrop = kDwmSbtNone;
-    if (config_.backdrop == BackdropStyle::Mica) backdrop = kDwmSbtMainWindow;
-    else if (config_.backdrop == BackdropStyle::Acrylic) backdrop = kDwmSbtTransientWindow;
+    if (dwm_glass) {
+        if (config_.backdrop == BackdropStyle::Mica) backdrop = kDwmSbtMainWindow;
+        else if (config_.backdrop == BackdropStyle::MicaAlt) backdrop = kDwmSbtTabbedWindow;
+        else if (config_.backdrop == BackdropStyle::Acrylic) backdrop = kDwmSbtTransientWindow;
+    }
     (void)DwmSetWindowAttribute(hwnd_, kDwmwaSystemBackdropType, &backdrop, sizeof(backdrop));
 
-    // Extend DWM frame 1px into top so Windows 11 keeps crisp rounded corners & drop shadow
-    // with our frameless integrated titlebar/tab bar.
-    const MARGINS margins{0, 0, 1, 0};
+    // When DWM glass transparency is enabled (Mica / Mica Alt / Acrylic), extend the DWM sheet
+    // across the entire client area so our premultiplied Direct2D alpha lets the OS backdrop shine
+    // through while terminal text remains 100% crisp and opaque. Otherwise extend 1px at top for
+    // Windows 11 rounded corners & drop shadow.
+    const MARGINS margins = dwm_glass ? MARGINS{-1, -1, -1, -1} : MARGINS{0, 0, 1, 0};
     (void)DwmExtendFrameIntoClientArea(hwnd_, &margins);
 }
 
@@ -318,9 +375,13 @@ void MainWindow::rebind_pane_callbacks(Pane& pane) {
     raw->parser.on_reply = [raw](std::string_view reply) {
         raw->send(reply);
     };
-    raw->buffer.on_title_changed = [raw](std::string_view) {
+    raw->buffer.on_title_changed = [raw](std::string_view new_title) {
         if (HWND h = raw->owner_hwnd.load(std::memory_order_acquire)) {
             if (auto* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(h, GWLP_USERDATA))) {
+                if (raw->sftp_view && !raw->profile.is_local()) {
+                    auto det = ssh::sftp_detect_target_from_title(new_title, raw->profile.host, raw->profile.username);
+                    raw->sftp_view->set_detected_jump_target(det.value_or(""));
+                }
                 self->update_window_title();
                 self->request_repaint();
             }
@@ -421,6 +482,7 @@ void MainWindow::connect_pane(Pane& pane) {
     SshProfile effective_profile = pane.profile;
     // Enforce global strict_host_key_checking as a security floor across all profiles
     effective_profile.strict_host_key = pane.profile.strict_host_key || config_.strict_host_key_checking;
+    auto jump_chain = profiles_.resolve_jump_chain(effective_profile, config_.strict_host_key_checking);
     pane.ssh_session.connect(
         effective_profile,
         config_.term,
@@ -428,7 +490,8 @@ void MainWindow::connect_pane(Pane& pane) {
         pane.buffer.rows(),
         config_.connect_timeout_sec,
         wide_to_utf8(ConfigManager::known_hosts_path().wstring()),
-        std::move(cb));
+        std::move(cb),
+        std::move(jump_chain));
 }
 
 TopBarActions MainWindow::current_top_actions() const noexcept {
@@ -473,6 +536,11 @@ void MainWindow::ensure_sftp_view(Pane& pane) {
         ? pane.profile.host
         : (pane.profile.username + "@" + pane.profile.host);
     pane.sftp_view->set_host_label(host_lbl);
+    if (auto det = ssh::sftp_detect_target_from_title(pane.buffer.title(), pane.profile.host, pane.profile.username)) {
+        pane.sftp_view->set_detected_jump_target(*det);
+    } else {
+        pane.sftp_view->set_detected_jump_target({});
+    }
 
     const uint64_t pid = pane.id;
     SftpCallbacks cb;
@@ -551,6 +619,11 @@ void MainWindow::ensure_sftp_view(Pane& pane) {
     cb.on_rename = [this, pid](const std::string& old_p, const std::string& new_p) {
         if (Pane* p = find_pane_by_id(pid)) {
             p->ssh_session.sftp_rename(old_p, new_p);
+        }
+    };
+    cb.on_set_jump_target = [this, pid](const std::string& target) {
+        if (Pane* p = find_pane_by_id(pid)) {
+            p->ssh_session.sftp_set_jump_target(target);
         }
     };
     cb.on_cancel_transfer = [this, pid]() {
@@ -1141,6 +1214,40 @@ void MainWindow::show_new_tab_context_menu(float dip_x, float dip_y, POINT scree
     request_repaint();
 }
 
+void MainWindow::show_sftp_context_menu(
+    uint64_t pane_id,
+    const SftpContextTarget& target,
+    float dip_x,
+    float dip_y) {
+    sftp_ctx_pane_id_ = pane_id;
+    sftp_ctx_target_ = target;
+
+    ContextMenu m;
+    m.open = true;
+    m.anchor_x = dip_x;
+    m.anchor_y = dip_y;
+    m.width = 236.0f;
+    m.target_tab_idx = active_idx_;
+
+    if (target.navigable) {
+        m.items.push_back({IDM_SFTP_OPEN, L"Open Folder", {}, false, false, true});
+        m.items.push_back({0, {}, {}, true, false, false});
+        m.items.push_back({IDM_SFTP_DOWNLOAD_DIR, L"Download Folder...", {}, false, false, true});
+        m.items.push_back({IDM_SFTP_DOWNLOAD_TAR, L"Download as .tar Archive...", {}, false, false, true});
+        m.items.push_back({0, {}, {}, true, false, false});
+        m.items.push_back({IDM_SFTP_RENAME, L"Rename", {}, false, false, true});
+        m.items.push_back({IDM_SFTP_DELETE, L"Delete Folder", {}, false, true, true});
+    } else {
+        m.items.push_back({IDM_SFTP_DOWNLOAD, L"Download File...", {}, false, false, true});
+        m.items.push_back({0, {}, {}, true, false, false});
+        m.items.push_back({IDM_SFTP_RENAME, L"Rename", {}, false, false, true});
+        m.items.push_back({IDM_SFTP_DELETE, L"Delete File", {}, false, true, true});
+    }
+
+    context_menu_ = std::move(m);
+    request_repaint();
+}
+
 void MainWindow::execute_context_menu_command(UINT cmd) {
     const size_t tab_idx = context_menu_.target_tab_idx;
     const POINT screen_pt = context_menu_.screen_pt;
@@ -1148,6 +1255,76 @@ void MainWindow::execute_context_menu_command(UINT cmd) {
     context_menu_.items.clear();
     context_menu_.hover_index = -1;
     request_repaint();
+
+    if (cmd >= IDM_SFTP_OPEN && cmd <= IDM_SFTP_DELETE) {
+        Pane* p = find_pane_by_id(sftp_ctx_pane_id_);
+        if (!p || !p->sftp_view) return;
+        const SftpContextTarget tgt = sftp_ctx_target_;
+        switch (cmd) {
+        case IDM_SFTP_OPEN:
+            p->sftp_view->set_loading(true);
+            p->ssh_session.sftp_list_dir(tgt.remote_path);
+            break;
+        case IDM_SFTP_DOWNLOAD: {
+            const std::string safe_name = ssh::sftp_sanitize_windows_filename(tgt.name);
+            const std::wstring wname = utf8_to_wide(safe_name);
+            wchar_t file_buf[4096]{};
+            const size_t copy_n = std::min<size_t>(wname.size(), std::size(file_buf) - 1);
+            std::copy_n(wname.data(), copy_n, file_buf);
+
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hwnd_;
+            ofn.lpstrFile = file_buf;
+            ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
+            ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+            if (GetSaveFileNameW(&ofn)) {
+                p->ssh_session.sftp_download(tgt.remote_path, file_buf);
+            }
+            break;
+        }
+        case IDM_SFTP_DOWNLOAD_DIR: {
+            if (auto base_dir = pick_local_folder(hwnd_, L"Choose destination folder for download")) {
+                const std::string safe_dir = ssh::sftp_sanitize_windows_filename(tgt.name);
+                const std::filesystem::path dest = std::filesystem::path(*base_dir) / utf8_to_wide(safe_dir);
+                p->ssh_session.sftp_download_dir(tgt.remote_path, dest.wstring());
+            }
+            break;
+        }
+        case IDM_SFTP_DOWNLOAD_TAR: {
+            const std::string safe_name = ssh::sftp_sanitize_windows_filename(tgt.name) + ".tar";
+            const std::wstring wname = utf8_to_wide(safe_name);
+            wchar_t file_buf[4096]{};
+            const size_t copy_n = std::min<size_t>(wname.size(), std::size(file_buf) - 1);
+            std::copy_n(wname.data(), copy_n, file_buf);
+
+            OPENFILENAMEW ofn{};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hwnd_;
+            ofn.lpstrFile = file_buf;
+            ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
+            ofn.lpstrFilter = L"TAR Archive (*.tar)\0*.tar\0All Files (*.*)\0*.*\0";
+            ofn.lpstrDefExt = L"tar";
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+            if (GetSaveFileNameW(&ofn)) {
+                p->ssh_session.sftp_download_dir_as_tar(tgt.remote_path, tgt.name, file_buf);
+            }
+            break;
+        }
+        case IDM_SFTP_RENAME:
+            p->sftp_view->start_rename_prompt(tgt.name, tgt.is_dir);
+            request_repaint();
+            break;
+        case IDM_SFTP_DELETE:
+            p->sftp_view->start_delete_prompt(tgt.name, tgt.is_dir);
+            request_repaint();
+            break;
+        default:
+            break;
+        }
+        return;
+    }
 
     if (cmd == IDM_NEW_POWERSHELL) {
         open_tab_for_profile(SshProfile::make_powershell());
@@ -1258,6 +1435,10 @@ void MainWindow::perform_action(int action_id) {
         if (Pane* p = active_pane()) {
             std::string clip = clipboard_read_utf8(hwnd_);
             if (!clip.empty()) {
+                if (config_.scroll_on_paste) {
+                    p->buffer.reset_viewport_scroll();
+                }
+                p->buffer.clear_selection();
                 std::string norm;
                 norm.reserve(clip.size());
                 for (size_t i = 0; i < clip.size(); ++i) {
@@ -1275,6 +1456,8 @@ void MainWindow::perform_action(int action_id) {
                 } else {
                     p->send(norm);
                 }
+                cursor_blink_on_ = true;
+                request_repaint();
             }
         }
         break;
@@ -1759,6 +1942,18 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             IsZoomed(hwnd_) != FALSE);
 
         EndPaint(hwnd_, &ps);
+
+        // Drive smooth 30fps fade-out animation timer only while an SFTP or Settings toast is fading
+        const bool need_anim =
+            (active_sftp_view() && active_sftp_view()->needs_animation_tick()) ||
+            (act && act->is_settings && act->settings_view && act->settings_view->needs_animation_tick());
+        if (need_anim && !ui_anim_timer_active_) {
+            SetTimer(hwnd_, kTimerSftpAnim, 33, nullptr);
+            ui_anim_timer_active_ = true;
+        } else if (!need_anim && ui_anim_timer_active_) {
+            KillTimer(hwnd_, kTimerSftpAnim);
+            ui_anim_timer_active_ = false;
+        }
         return 0;
     }
 
@@ -1772,6 +1967,18 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             if ((act && act->is_settings) || (sftp && sftp->has_text_focus()) || config_.cursor_blink) {
                 cursor_blink_on_ = !cursor_blink_on_;
                 request_repaint();
+            }
+        } else if (wp == kTimerSftpAnim) {
+            const Tab* act = active_tab();
+            SftpView* sftp = active_sftp_view();
+            const bool need_anim =
+                (sftp && sftp->needs_animation_tick()) ||
+                (act && act->is_settings && act->settings_view && act->settings_view->needs_animation_tick());
+            if (need_anim) {
+                request_repaint();
+            } else {
+                KillTimer(hwnd_, kTimerSftpAnim);
+                ui_anim_timer_active_ = false;
             }
         }
         return 0;
@@ -1834,6 +2041,9 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             if (Pane* p = find_pane_by_id(ev_msg->pane_id)) {
                 ensure_sftp_view(*p);
                 p->sftp_view->apply_event(ev_msg->ev);
+                if (p->sftp_view->needs_animation_tick()) {
+                    SetTimer(hwnd_, kTimerSftpAnim, 33, nullptr);
+                }
                 request_repaint();
             }
         }
@@ -2223,7 +2433,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                     }
 
                     const DWORD now = GetTickCount();
-                    if (now - last_click_tick_ <= GetDoubleClickTime() &&
+                    if (!shift && now - last_click_tick_ <= GetDoubleClickTime() &&
                         row == last_click_row_ && col == last_click_col_ &&
                         selecting_pane_id_ == lf.pane->id) {
                         ++click_streak_;
@@ -2233,26 +2443,49 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                     last_click_tick_ = now;
                     last_click_row_ = row;
                     last_click_col_ = col;
-                    selecting_pane_id_ = lf.pane->id;
 
-                    if (click_streak_ == 2) {
+                    if (shift &&
+                        (lf.pane->buffer.selection().active ||
+                         (has_click_anchor_ && selecting_pane_id_ == lf.pane->id))) {
+                        // Shift+Click extends the current selection (or from the last clicked cell, even across scrollback!)
+                        const uint64_t keep_id = lf.pane->id;
+                        t->root->for_each_pane([keep_id](Pane& p) {
+                            if (p.id != keep_id) p.buffer.clear_selection();
+                        });
+                        if (lf.pane->buffer.selection().active) {
+                            lf.pane->buffer.extend_selection(row, col);
+                        } else {
+                            lf.pane->buffer.start_selection_abs(sel_anchor_abs_line_, sel_anchor_col_);
+                            lf.pane->buffer.update_selection(row, col);
+                        }
+                        selecting_pane_id_ = lf.pane->id;
+                        selecting_ = true;
+                        selection_dragged_ = true;
+                        click_streak_ = 0;
+                        SetCapture(hwnd_);
+                    } else if (click_streak_ == 2) {
+                        selecting_pane_id_ = lf.pane->id;
                         lf.pane->buffer.select_word_at(row, col);
                         selecting_ = false;
                         selection_dragged_ = false;
                     } else if (click_streak_ >= 3) {
+                        selecting_pane_id_ = lf.pane->id;
                         lf.pane->buffer.select_line_at(row);
                         selecting_ = false;
                         selection_dragged_ = false;
                         click_streak_ = 0;
                     } else {
                         // Single click clears any previous highlight without marking a single cell;
-                        // selection begins only once the user drags.
+                        // remembers anchor in absolute scrollback coordinates for drag or Shift+Click.
                         t->root->for_each_pane([](Pane& p) { p.buffer.clear_selection(); });
+                        selecting_pane_id_ = lf.pane->id;
                         selecting_ = true;
                         selection_dragged_ = false;
                         sel_start_px_ = {px, py};
                         sel_anchor_row_ = row;
                         sel_anchor_col_ = col;
+                        sel_anchor_abs_line_ = lf.pane->buffer.view_row_to_abs_line(row);
+                        has_click_anchor_ = true;
                         SetCapture(hwnd_);
                     }
                     request_repaint();
@@ -2466,7 +2699,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
                             const bool moved_px = (std::abs(px - sel_start_px_.x) >= 4 || std::abs(py - sel_start_px_.y) >= 4);
                             if (moved_cell || moved_px) {
                                 selection_dragged_ = true;
-                                lf.pane->buffer.start_selection(sel_anchor_row_, sel_anchor_col_);
+                                lf.pane->buffer.start_selection_abs(sel_anchor_abs_line_, sel_anchor_col_);
                                 lf.pane->buffer.update_selection(row, col);
                                 request_repaint();
                             }
@@ -2794,6 +3027,19 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        // Right-click on SFTP drawer -> item context menu (Download Folder / Download as .tar / Rename / Delete)
+        if (Pane* sp = active_pane(); sp && sp->sftp_open && sp->sftp_view) {
+            const RectF sftp_rc = current_sftp_rect();
+            if (sftp_rc.width() > 0.0f && sftp_rc.contains(dx, dy)) {
+                if (auto row_tgt = sp->sftp_view->hit_test_row_for_context(dx, dy)) {
+                    show_sftp_context_menu(sp->id, *row_tgt, dx, dy);
+                } else {
+                    request_repaint();
+                }
+                return 0;
+            }
+        }
+
         // Right-click on terminal -> copy selection or paste
         if (Tab* t = active_tab(); t && !t->is_settings && t->root) {
             std::vector<PaneNode::LeafLayout> leaves;
@@ -2886,6 +3132,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
         closing_.store(true, std::memory_order_release);
         KillTimer(hwnd_, kTimerBlink);
+        KillTimer(hwnd_, kTimerSftpAnim);
         for (auto& t : tabs_) {
             if (!t->is_settings && t->root) {
                 t->root->for_each_pane([](Pane& p) {

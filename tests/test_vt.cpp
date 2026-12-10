@@ -174,3 +174,29 @@ ZT_TEST(vt_alternate_scroll_mode_1007) {
     parser.feed("\x1b[?1007h");
     ZT_ASSERT(buf.modes().alt_scroll_mode);
 }
+
+ZT_TEST(vt_shift_click_extend_selection_up_and_down) {
+    zt::TerminalBuffer buf(20, 4, 100);
+    zt::VtParser parser(buf);
+    parser.feed("line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\nline-5");
+    // Visible rows at viewport_offset=0 are line-2, line-3, line-4, line-5 (sb_count=2)
+    ZT_ASSERT_EQ(buf.scrollback_count(), 2);
+
+    // Mark "line-5" on the bottom visible row (view_row=3, cols 0..5)
+    buf.start_selection(3, 0);
+    buf.update_selection(3, 5);
+    ZT_ASSERT_EQ(buf.selected_text(), std::string("line-5"));
+
+    // Scroll up into scrollback so line-0 is at view_row=0, then Shift+Click at (0, 0)
+    buf.scroll_viewport(2);
+    buf.extend_selection(0, 0);
+    // Entire range from line-0 through the full previously-marked "line-5" must stay selected!
+    ZT_ASSERT_EQ(buf.selected_text(), std::string("line-0\r\nline-1\r\nline-2\r\nline-3\r\nline-4\r\nline-5"));
+
+    // Now test extending downward from a mid-screen word selection
+    buf.reset_viewport_scroll();
+    buf.start_selection(0, 0); // "line-2"
+    buf.update_selection(0, 5);
+    buf.extend_selection(2, 5); // down to "line-4"
+    ZT_ASSERT_EQ(buf.selected_text(), std::string("line-2\r\nline-3\r\nline-4"));
+}

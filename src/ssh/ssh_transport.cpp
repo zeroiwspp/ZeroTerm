@@ -125,6 +125,10 @@ SshTransport::~SshTransport() {
 }
 
 void SshTransport::close() noexcept {
+    if (jump_transport_) {
+        jump_transport_->close_direct_tcpip_channel();
+        jump_transport_ = nullptr;
+    }
     if (sock_ != kInvalidSock) {
         closesocket(static_cast<SOCKET>(sock_));
         sock_ = kInvalidSock;
@@ -145,6 +149,12 @@ void SshTransport::close() noexcept {
     in_kex_ = false;
     shell_ch_.reset(0);
     sftp_ch_.reset(1);
+    tunnel_ch_.reset(2);
+    tunnel_rx_.clear();
+    tunnel_rx_off_ = 0;
+    sftp_stderr_.clear();
+    deferred_rx_packets_.clear();
+    deferred_rx_bytes_ = 0;
     agent_channels_.clear();
     next_extra_local_id_ = 1;
     agent_forwarding_enabled_ = false;
@@ -154,7 +164,8 @@ uint32_t SshTransport::allocate_local_channel_id() noexcept {
     for (int tries = 0; tries < 64; ++tries) {
         uint32_t cand = next_extra_local_id_++;
         if (cand == 0) cand = next_extra_local_id_++;
-        bool collision = (sftp_ch_.open && sftp_ch_.local_id == cand);
+        bool collision = (sftp_ch_.open && sftp_ch_.local_id == cand) ||
+                         (tunnel_ch_.open && tunnel_ch_.local_id == cand);
         for (const auto& ac : agent_channels_) {
             if (ac.ch.local_id == cand) {
                 collision = true;
@@ -168,6 +179,9 @@ uint32_t SshTransport::allocate_local_channel_id() noexcept {
 }
 
 int SshTransport::wait_readable(int timeout_ms, std::stop_token st) {
+    if (jump_transport_) {
+        return jump_transport_->tunnel_wait_readable(timeout_ms, st);
+    }
     if (sock_ == kInvalidSock) return -1;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
 
@@ -197,6 +211,9 @@ int SshTransport::wait_readable(int timeout_ms, std::stop_token st) {
 }
 
 bool SshTransport::send_raw_all(std::span<const uint8_t> bytes, std::stop_token st, std::string& err_out) {
+    if (jump_transport_) {
+        return jump_transport_->tunnel_send(bytes, st, err_out);
+    }
     if (sock_ == kInvalidSock) {
         err_out = "Socket not connected.";
         return false;
@@ -238,6 +255,9 @@ bool SshTransport::send_raw_all(std::span<const uint8_t> bytes, std::stop_token 
 }
 
 bool SshTransport::recv_raw_exact(std::span<uint8_t> out, int timeout_ms, std::stop_token st, std::string& err_out) {
+    if (jump_transport_) {
+        return jump_transport_->tunnel_recv_exact(out, timeout_ms, st, err_out);
+    }
     if (sock_ == kInvalidSock) {
         err_out = "Socket not connected.";
         return false;
@@ -552,51 +572,94 @@ bool SshTransport::maybe_rekey(std::stop_token st, std::string& err_out) {
     return perform_kex(std::nullopt, st, err_out);
 }
 
+SshTransport::RecvPacketResult SshTransport::recv_one_packet_filtered(
+    std::vector<uint8_t>& payload_out,
+    int timeout_ms,
+    std::stop_token st,
+    std::string& err_out) {
+    if (!deferred_rx_packets_.empty()) {
+        payload_out = std::move(deferred_rx_packets_.front());
+        deferred_rx_packets_.pop_front();
+        deferred_rx_bytes_ = (payload_out.size() <= deferred_rx_bytes_)
+                                 ? (deferred_rx_bytes_ - payload_out.size())
+                                 : 0;
+    } else {
+        if (!recv_packet(payload_out, timeout_ms, st, err_out)) {
+            return RecvPacketResult::Error;
+        }
+    }
+    if (payload_out.empty()) {
+        return RecvPacketResult::HandledTransport;
+    }
+    const uint8_t msg = payload_out[0];
+
+    if (msg == Msg::Disconnect) {
+        WireReader rd(std::span<const uint8_t>(payload_out).subspan(1));
+        uint32_t reason = 0;
+        std::string desc;
+        (void)rd.read_u32(reason);
+        (void)rd.read_string(desc);
+        err_out = "Server disconnected (" + std::to_string(reason) + "): " + desc;
+        return RecvPacketResult::Error;
+    }
+    if (msg == Msg::Ignore || msg == Msg::Debug || msg == Msg::ExtInfo ||
+        msg == Msg::UserauthBanner || msg == Msg::Unimplemented) {
+        if (strict_kex_ && !initial_kex_done_) {
+            err_out = "Strict KEX violation: unexpected message before NEWKEYS.";
+            return RecvPacketResult::Error;
+        }
+        return RecvPacketResult::HandledTransport;
+    }
+    if (msg == Msg::Ping) {
+        WireReader rd(std::span<const uint8_t>(payload_out).subspan(1));
+        std::span<const uint8_t> data;
+        if (rd.read_bytes(data)) {
+            WireWriter pong(data.size() + 8);
+            pong.write_byte(Msg::Pong);
+            pong.write_bytes(data);
+            (void)send_packet(pong.span(), st, err_out);
+        }
+        return RecvPacketResult::HandledTransport;
+    }
+    if (msg == Msg::GlobalRequest) {
+        WireReader rd(std::span<const uint8_t>(payload_out).subspan(1));
+        std::string req_name;
+        bool want_reply = false;
+        if (rd.read_string(req_name) && rd.read_bool(want_reply) && want_reply) {
+            const uint8_t reply[1] = {Msg::RequestFailure};
+            (void)send_packet(reply, st, err_out);
+        }
+        return RecvPacketResult::HandledTransport;
+    }
+    if (msg == Msg::KexInit && initial_kex_done_) {
+        // Server-initiated rekeying
+        if (!perform_kex(std::move(payload_out), st, err_out)) {
+            return RecvPacketResult::Error;
+        }
+        return RecvPacketResult::HandledTransport;
+    }
+    return RecvPacketResult::Packet;
+}
+
 bool SshTransport::recv_packet_filtered(
     std::vector<uint8_t>& payload_out,
     int timeout_ms,
     std::stop_token st,
     std::string& err_out) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
     while (true) {
-        if (!recv_packet(payload_out, timeout_ms, st, err_out)) {
+        const auto now = std::chrono::steady_clock::now();
+        int rem_ms = 1;
+        if (now < deadline) {
+            rem_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (rem_ms < 1) rem_ms = 1;
+        } else if (deferred_rx_packets_.empty()) {
+            err_out = "Timed out waiting for server data.";
             return false;
         }
-        const uint8_t msg = payload_out[0];
-
-        if (msg == Msg::Disconnect) {
-            WireReader rd(std::span<const uint8_t>(payload_out).subspan(1));
-            uint32_t reason = 0;
-            std::string desc;
-            (void)rd.read_u32(reason);
-            (void)rd.read_string(desc);
-            err_out = "Server disconnected (" + std::to_string(reason) + "): " + desc;
-            return false;
-        }
-        if (msg == Msg::Ignore || msg == Msg::Debug || msg == Msg::ExtInfo || msg == Msg::UserauthBanner) {
-            if (strict_kex_ && !initial_kex_done_) {
-                err_out = "Strict KEX violation: unexpected message before NEWKEYS.";
-                return false;
-            }
-            continue;
-        }
-        if (msg == Msg::GlobalRequest) {
-            WireReader rd(std::span<const uint8_t>(payload_out).subspan(1));
-            std::string req_name;
-            bool want_reply = false;
-            if (rd.read_string(req_name) && rd.read_bool(want_reply) && want_reply) {
-                const uint8_t reply[1] = {Msg::RequestFailure};
-                (void)send_packet(reply, st, err_out);
-            }
-            continue;
-        }
-        if (msg == Msg::KexInit && initial_kex_done_) {
-            // Server-initiated rekeying
-            if (!perform_kex(std::move(payload_out), st, err_out)) {
-                return false;
-            }
-            continue;
-        }
-        return true;
+        const auto res = recv_one_packet_filtered(payload_out, rem_ms, st, err_out);
+        if (res == RecvPacketResult::Packet) return true;
+        if (res == RecvPacketResult::Error) return false;
     }
 }
 
@@ -757,16 +820,73 @@ bool SshTransport::perform_kex(
         return false;
     }
 
-    // Receive server SSH_MSG_KEXINIT
+    auto parse_disconnect = [&](std::span<const uint8_t> pkt) {
+        WireReader drd(pkt.subspan(1));
+        uint32_t reason = 0;
+        std::string desc;
+        (void)drd.read_u32(reason);
+        (void)drd.read_string(desc);
+        err_out = "Server disconnected (" + std::to_string(reason) + "): " + desc;
+    };
+
+    // RFC 4253 §7.1 / §9: helper for receiving KEX protocol packets while cleanly
+    // handling interleaved transport messages (IGNORE/DEBUG/UNIMPLEMENTED) and
+    // buffering in-flight channel packets that arrived before the peer saw our KEXINIT.
+    auto recv_kex_msg = [&](uint8_t expected_msg, bool buffer_in_flight, std::vector<uint8_t>& out_pkt, const char* expected_name) -> bool {
+        const auto kex_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (true) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= kex_deadline) {
+                err_out = "Timed out waiting for " + std::string(expected_name) + " from server.";
+                return false;
+            }
+            const int rem_ms = std::max(1, static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(kex_deadline - now).count()));
+            if (!recv_packet(out_pkt, rem_ms, st, err_out)) return false;
+            if (out_pkt.empty()) continue;
+
+            const uint8_t m = out_pkt[0];
+            if (m == Msg::Disconnect) {
+                parse_disconnect(out_pkt);
+                return false;
+            }
+            if (m == expected_msg) {
+                return true;
+            }
+            if (m == Msg::Ignore || m == Msg::Debug || m == Msg::Unimplemented) {
+                if (strict_kex_ && !initial_kex_done_) {
+                    err_out = "Strict KEX violation: unexpected message during initial key exchange.";
+                    return false;
+                }
+                continue;
+            }
+            if (buffer_in_flight && initial_kex_done_) {
+                if (deferred_rx_packets_.size() >= kMaxDeferredPackets ||
+                    deferred_rx_bytes_ + out_pkt.size() > kMaxDeferredBytes) {
+                    err_out = "Too many in-flight packets queued while waiting for server rekey.";
+                    return false;
+                }
+                deferred_rx_bytes_ += out_pkt.size();
+                deferred_rx_packets_.push_back(std::move(out_pkt));
+                continue;
+            }
+            err_out = "Expected " + std::string(expected_name) + " from server (got opcode " + std::to_string(m) + ").";
+            return false;
+        }
+    };
+
+    // Receive server SSH_MSG_KEXINIT (buffering any in-flight channel packets during mid-session rekey!)
     std::vector<uint8_t> s_kex;
     if (server_kexinit_already_read.has_value()) {
         s_kex = std::move(*server_kexinit_already_read);
+        if (s_kex.empty() || s_kex[0] != Msg::KexInit) {
+            err_out = "Expected SSH_MSG_KEXINIT from server.";
+            return false;
+        }
     } else {
-        if (!recv_packet(s_kex, 15000, st, err_out)) return false;
-    }
-    if (s_kex.empty() || s_kex[0] != Msg::KexInit) {
-        err_out = "Expected SSH_MSG_KEXINIT from server.";
-        return false;
+        if (!recv_kex_msg(Msg::KexInit, true, s_kex, "SSH_MSG_KEXINIT")) {
+            return false;
+        }
     }
 
     WireReader rd(std::span<const uint8_t>(s_kex).subspan(1));
@@ -863,13 +983,8 @@ bool SshTransport::perform_kex(
 
     // Receive SSH_MSG_KEX_ECDH_REPLY
     std::vector<uint8_t> reply;
-    if (!recv_packet(reply, 15000, st, err_out)) {
+    if (!recv_kex_msg(Msg::KexEcdhReply, false, reply, "SSH_MSG_KEX_ECDH_REPLY")) {
         crypto::secure_wipe(eph_priv.data(), eph_priv.size());
-        return false;
-    }
-    if (reply.empty() || reply[0] != Msg::KexEcdhReply) {
-        crypto::secure_wipe(eph_priv.data(), eph_priv.size());
-        err_out = "Expected SSH_MSG_KEX_ECDH_REPLY from server.";
         return false;
     }
 
@@ -946,13 +1061,8 @@ bool SshTransport::perform_kex(
 
     // Receive server SSH_MSG_NEWKEYS and switch RX keys
     std::vector<uint8_t> srv_nk;
-    if (!recv_packet(srv_nk, 15000, st, err_out)) {
+    if (!recv_kex_msg(Msg::NewKeys, false, srv_nk, "SSH_MSG_NEWKEYS")) {
         crypto::secure_wipe(shared_k.data(), shared_k.size());
-        return false;
-    }
-    if (srv_nk.empty() || srv_nk[0] != Msg::NewKeys) {
-        crypto::secure_wipe(shared_k.data(), shared_k.size());
-        err_out = "Expected SSH_MSG_NEWKEYS from server.";
         return false;
     }
     if (!derive_and_install_keys(shared_k, exchange_h, c2s_cipher, s2c_cipher, c2s_mac, s2c_mac, false, true)) {
@@ -1050,7 +1160,25 @@ bool SshTransport::connect_and_handshake(
     setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
 
     sock_ = static_cast<uintptr_t>(s);
+    return handshake_after_connect(timeout_sec, st, err_out);
+}
 
+bool SshTransport::connect_and_handshake_via_jump(
+    SshTransport& jump_transport,
+    std::string_view host,
+    uint16_t port,
+    int timeout_sec,
+    std::stop_token st,
+    std::string& err_out) {
+    close();
+    if (!jump_transport.open_direct_tcpip_channel(host, port, st, err_out)) {
+        return false;
+    }
+    jump_transport_ = &jump_transport;
+    return handshake_after_connect(timeout_sec, st, err_out);
+}
+
+bool SshTransport::handshake_after_connect(int timeout_sec, std::stop_token st, std::string& err_out) {
     // Send client SSH banner
     const std::string banner_line = client_banner_ + "\r\n";
     if (!send_raw_all(
@@ -1505,7 +1633,9 @@ bool SshTransport::open_shell(
 bool SshTransport::open_sftp_channel(
     const std::function<void(std::span<const uint8_t>)>& on_shell_data,
     std::stop_token st,
-    std::string& err_out) {
+    std::string& err_out,
+    std::string_view jump_exec_cmd,
+    bool request_agent_forward) {
     if (sftp_open()) return true;
     if (!is_connected() || shell_ch_.closed) {
         err_out = "SSH connection is not active.";
@@ -1514,6 +1644,7 @@ bool SshTransport::open_sftp_channel(
 
     const uint32_t lid = allocate_local_channel_id();
     sftp_ch_.reset(lid);
+    sftp_stderr_.clear();
 
     // 1. SSH_MSG_CHANNEL_OPEN "session" for multiplexed SFTP channel
     {
@@ -1550,8 +1681,8 @@ bool SshTransport::open_sftp_channel(
         }
     }
 
-    // 2. Request SFTP subsystem ("subsystem" = "sftp", RFC 4254 Section 6.5)
-    {
+    // 2. Either request direct SFTP subsystem ("subsystem" = "sftp") OR agent-forwarded jump exec ("ssh -s target sftp")
+    if (jump_exec_cmd.empty()) {
         WireWriter w(64);
         w.write_byte(Msg::ChannelRequest);
         w.write_u32(sftp_ch_.remote_id);
@@ -1588,13 +1719,89 @@ bool SshTransport::open_sftp_channel(
                 return false;
             }
         }
+    } else {
+        // Request agent forwarding on the SFTP jump session channel only when hopping via nested `ssh`
+        if (request_agent_forward && agent_forward_handler_) {
+            WireWriter aw(64);
+            aw.write_byte(Msg::ChannelRequest);
+            aw.write_u32(sftp_ch_.remote_id);
+            aw.write_string("auth-agent-req@openssh.com");
+            aw.write_bool(true);
+            if (!send_packet(aw.span(), st, err_out)) {
+                close_sftp_channel();
+                return false;
+            }
+            while (true) {
+                std::vector<uint8_t> pkt;
+                if (!recv_packet_filtered(pkt, 15000, st, err_out)) {
+                    close_sftp_channel();
+                    return false;
+                }
+                if (pkt[0] == Msg::ChannelSuccess) {
+                    WireReader rd(std::span<const uint8_t>(pkt).subspan(1));
+                    uint32_t recip = 0;
+                    if (rd.read_u32(recip) && recip == sftp_ch_.local_id) {
+                        agent_forwarding_enabled_ = true;
+                        break;
+                    }
+                }
+                if (pkt[0] == Msg::ChannelFailure) {
+                    WireReader rd(std::span<const uint8_t>(pkt).subspan(1));
+                    uint32_t recip = 0;
+                    if (rd.read_u32(recip) && recip == sftp_ch_.local_id) {
+                        break; // Continue even if bastion declined agent forwarding (bastion may have its own key)
+                    }
+                }
+                if (!handle_channel_packet(pkt, &on_shell_data, nullptr, st, err_out)) {
+                    close_sftp_channel();
+                    return false;
+                }
+            }
+        }
+
+        // Launch jumped SFTP over bastion's ssh client ("exec")
+        WireWriter ew(jump_exec_cmd.size() + 32);
+        ew.write_byte(Msg::ChannelRequest);
+        ew.write_u32(sftp_ch_.remote_id);
+        ew.write_string("exec");
+        ew.write_bool(true);
+        ew.write_string(jump_exec_cmd);
+        if (!send_packet(ew.span(), st, err_out)) {
+            close_sftp_channel();
+            return false;
+        }
+        while (true) {
+            std::vector<uint8_t> pkt;
+            if (!recv_packet_filtered(pkt, 15000, st, err_out)) {
+                close_sftp_channel();
+                return false;
+            }
+            if (pkt[0] == Msg::ChannelSuccess) {
+                WireReader rd(std::span<const uint8_t>(pkt).subspan(1));
+                uint32_t recip = 0;
+                if (rd.read_u32(recip) && recip == sftp_ch_.local_id) break;
+            }
+            if (pkt[0] == Msg::ChannelFailure) {
+                WireReader rd(std::span<const uint8_t>(pkt).subspan(1));
+                uint32_t recip = 0;
+                if (rd.read_u32(recip) && recip == sftp_ch_.local_id) {
+                    err_out = "Bastion server refused SFTP jump exec request.";
+                    close_sftp_channel();
+                    return false;
+                }
+            }
+            if (!handle_channel_packet(pkt, &on_shell_data, nullptr, st, err_out)) {
+                close_sftp_channel();
+                return false;
+            }
+        }
     }
 
     return true;
 }
 
 void SshTransport::close_sftp_channel() noexcept {
-    if (sock_ != kInvalidSock && sftp_ch_.open && !sftp_ch_.closed) {
+    if (is_connected() && sftp_ch_.open && !sftp_ch_.closed) {
         std::stop_source dummy;
         std::string ignored;
         WireWriter eof(8);
@@ -1610,6 +1817,200 @@ void SshTransport::close_sftp_channel() noexcept {
     sftp_ch_.open = false;
     sftp_ch_.closed = true;
     sftp_ch_.queued_tx.clear();
+}
+
+bool SshTransport::open_direct_tcpip_channel(
+    std::string_view dest_host,
+    uint16_t dest_port,
+    std::stop_token st,
+    std::string& err_out) {
+    if (!is_connected()) {
+        err_out = "Jump host transport is not connected.";
+        return false;
+    }
+    close_direct_tcpip_channel();
+
+    const uint32_t lid = allocate_local_channel_id();
+    tunnel_ch_.reset(lid);
+    tunnel_rx_.clear();
+    tunnel_rx_off_ = 0;
+
+    WireWriter w(dest_host.size() + 64);
+    w.write_byte(Msg::ChannelOpen);
+    w.write_string("direct-tcpip");
+    w.write_u32(tunnel_ch_.local_id);
+    w.write_u32(tunnel_ch_.local_window);
+    w.write_u32(kMaxLocalPacket);
+    w.write_string(dest_host);
+    w.write_u32(static_cast<uint32_t>(dest_port));
+    w.write_string("127.0.0.1");
+    w.write_u32(0);
+    if (!send_packet(w.span(), st, err_out)) return false;
+
+    while (true) {
+        std::vector<uint8_t> pkt;
+        if (!recv_packet_filtered(pkt, 15000, st, err_out)) return false;
+        if (pkt[0] == Msg::ChannelOpenConfirm) {
+            WireReader rd(std::span<const uint8_t>(pkt).subspan(1));
+            uint32_t recipient = 0;
+            if (!rd.read_u32(recipient) || recipient != tunnel_ch_.local_id ||
+                !rd.read_u32(tunnel_ch_.remote_id) ||
+                !rd.read_u32(tunnel_ch_.remote_window) ||
+                !rd.read_u32(tunnel_ch_.remote_max_packet)) {
+                err_out = "Malformed CHANNEL_OPEN_CONFIRMATION for direct-tcpip tunnel.";
+                return false;
+            }
+            tunnel_ch_.remote_max_packet = std::clamp<uint32_t>(tunnel_ch_.remote_max_packet, 1024, 65536);
+            tunnel_ch_.open = true;
+            return true;
+        }
+        if (pkt[0] == Msg::ChannelOpenFailure) {
+            WireReader rd(std::span<const uint8_t>(pkt).subspan(1));
+            uint32_t recipient = 0, reason = 0;
+            std::string desc;
+            (void)rd.read_u32(recipient);
+            (void)rd.read_u32(reason);
+            (void)rd.read_string(desc);
+            err_out = "Jump host refused direct-tcpip tunnel to " + std::string(dest_host) + ":" +
+                      std::to_string(dest_port) + (desc.empty() ? "." : (" (" + desc + ")."));
+            return false;
+        }
+        if (!handle_channel_packet(pkt, nullptr, nullptr, st, err_out)) return false;
+    }
+}
+
+void SshTransport::close_direct_tcpip_channel() noexcept {
+    if (is_connected() && tunnel_ch_.open && !tunnel_ch_.closed) {
+        std::stop_source dummy;
+        std::string ignored;
+        WireWriter eof(8);
+        eof.write_byte(Msg::ChannelEof);
+        eof.write_u32(tunnel_ch_.remote_id);
+        (void)send_packet(eof.span(), dummy.get_token(), ignored);
+
+        WireWriter cl(8);
+        cl.write_byte(Msg::ChannelClose);
+        cl.write_u32(tunnel_ch_.remote_id);
+        (void)send_packet(cl.span(), dummy.get_token(), ignored);
+    }
+    tunnel_ch_.open = false;
+    tunnel_ch_.closed = true;
+    tunnel_ch_.queued_tx.clear();
+    tunnel_rx_.clear();
+    tunnel_rx_off_ = 0;
+}
+
+bool SshTransport::pump_tunnel_packet(int timeout_ms, std::stop_token st, std::string& err_out) {
+    std::vector<uint8_t> pkt;
+    const auto res = recv_one_packet_filtered(pkt, timeout_ms, st, err_out);
+    if (res == RecvPacketResult::Error) return false;
+    if (res == RecvPacketResult::HandledTransport) return true;
+    return handle_channel_packet(pkt, nullptr, nullptr, st, err_out);
+}
+
+bool SshTransport::tunnel_send(std::span<const uint8_t> data, std::stop_token st, std::string& err_out) {
+    if (!tunnel_open()) {
+        err_out = "Jump tunnel channel is closed.";
+        return false;
+    }
+    if (!send_data_on_channel(tunnel_ch_, data, st, err_out)) return false;
+    while (!tunnel_ch_.queued_tx.empty() && tunnel_open() && !st.stop_requested()) {
+        if (!deferred_rx_packets_.empty()) {
+            if (!pump_tunnel_packet(5000, st, err_out)) return false;
+        } else {
+            const int r = wait_readable(25, st);
+            if (r < 0) {
+                err_out = "Jump host connection lost while sending.";
+                return false;
+            }
+            if (r > 0) {
+                if (!pump_tunnel_packet(5000, st, err_out)) return false;
+            }
+        }
+        if (tunnel_ch_.remote_window > 0) {
+            if (!send_data_on_channel(tunnel_ch_, {}, st, err_out)) return false;
+        }
+    }
+    return tunnel_ch_.queued_tx.empty();
+}
+
+int SshTransport::tunnel_wait_readable(int timeout_ms, std::stop_token st) {
+    if (tunnel_rx_off_ < tunnel_rx_.size()) return 1;
+    if (!tunnel_open()) return -1;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
+    while (!st.stop_requested()) {
+        if (tunnel_rx_off_ < tunnel_rx_.size()) return 1;
+        if (!tunnel_open()) return -1;
+
+        int rem_ms = 0;
+        if (timeout_ms > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return 0;
+            rem_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            rem_ms = std::clamp(rem_ms, 1, 50);
+        }
+        if (deferred_rx_packets_.empty()) {
+            const int r = wait_readable(rem_ms, st);
+            if (r < 0) return -1;
+            if (r == 0) {
+                if (timeout_ms == 0) return 0;
+                continue;
+            }
+        }
+        std::string ignored;
+        if (!pump_tunnel_packet(5000, st, ignored)) return -1;
+        if (tunnel_rx_off_ < tunnel_rx_.size()) return 1;
+        if (!tunnel_open()) return -1;
+        if (timeout_ms == 0) return 0;
+    }
+    return -1;
+}
+
+bool SshTransport::tunnel_recv_exact(std::span<uint8_t> out, int timeout_ms, std::stop_token st, std::string& err_out) {
+    size_t got = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
+    while (got < out.size()) {
+        if (st.stop_requested()) {
+            err_out = "Cancelled.";
+            return false;
+        }
+        const size_t avail = tunnel_rx_.size() - tunnel_rx_off_;
+        if (avail > 0) {
+            const size_t take = std::min(avail, out.size() - got);
+            std::memcpy(out.data() + got, tunnel_rx_.data() + tunnel_rx_off_, take);
+            tunnel_rx_off_ += take;
+            got += take;
+            if (tunnel_rx_off_ >= tunnel_rx_.size()) {
+                tunnel_rx_.clear();
+                tunnel_rx_off_ = 0;
+            } else if (tunnel_rx_off_ > 65536) {
+                tunnel_rx_.erase(tunnel_rx_.begin(), tunnel_rx_.begin() + static_cast<ptrdiff_t>(tunnel_rx_off_));
+                tunnel_rx_off_ = 0;
+            }
+            continue;
+        }
+        if (!tunnel_open()) {
+            err_out = "Remote host closed tunneled connection.";
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            err_out = "Timed out waiting for tunneled server data.";
+            return false;
+        }
+        const int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        const int r = tunnel_wait_readable(rem, st);
+        if (r < 0) {
+            err_out = st.stop_requested() ? "Cancelled." : "Jump host closed tunneled connection.";
+            return false;
+        }
+        if (r == 0) {
+            err_out = "Timed out waiting for tunneled server data.";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool SshTransport::send_data_on_channel(ChannelState& ch, std::span<const uint8_t> data, std::stop_token st, std::string& err_out) {
@@ -1686,8 +2087,9 @@ bool SshTransport::send_keepalive(std::stop_token st, std::string& err_out) {
 }
 
 void SshTransport::send_disconnect_graceful() noexcept {
-    if (sock_ == kInvalidSock) return;
+    if (!is_connected()) return;
     close_sftp_channel();
+    close_direct_tcpip_channel();
     std::stop_source dummy;
     std::string ignored;
     for (const auto& ac : agent_channels_) {
@@ -1802,6 +2204,7 @@ bool SshTransport::handle_channel_packet(
     auto channel_for_id = [&](uint32_t lid) -> ChannelState* {
         if (shell_ch_.open && lid == shell_ch_.local_id) return &shell_ch_;
         if (sftp_ch_.open && lid == sftp_ch_.local_id) return &sftp_ch_;
+        if (tunnel_ch_.open && lid == tunnel_ch_.local_id) return &tunnel_ch_;
         const ptrdiff_t aidx = find_agent_idx(lid);
         if (aidx >= 0) return &agent_channels_[static_cast<size_t>(aidx)].ch;
         return nullptr;
@@ -1884,6 +2287,7 @@ bool SshTransport::handle_channel_packet(
         if (!data.empty()) {
             if (ch == &shell_ch_ && on_shell_data && *on_shell_data) (*on_shell_data)(data);
             else if (ch == &sftp_ch_ && on_sftp_data && *on_sftp_data) (*on_sftp_data)(data);
+            else if (ch == &tunnel_ch_) tunnel_rx_.insert(tunnel_rx_.end(), data.begin(), data.end());
         }
         return replenish_window(*ch, data.size());
     }
@@ -1893,9 +2297,12 @@ bool SshTransport::handle_channel_packet(
         if (!rd.read_u32(lid) || !rd.read_u32(dtype) || !rd.read_bytes(data)) return false;
         ChannelState* ch = channel_for_id(lid);
         if (!ch) return true;
-        // Only deliver extended data (stderr) to shell; SFTP/agent stderr must NOT corrupt binary framing!
+        // Only deliver extended data (stderr) to shell; capture SFTP stderr for diagnostics without corrupting binary framing!
         if (ch == &shell_ch_ && !data.empty() && on_shell_data && *on_shell_data) {
             (*on_shell_data)(data);
+        } else if (ch == &sftp_ch_ && !data.empty() && sftp_stderr_.size() < 512) {
+            const size_t take = std::min(data.size(), 512 - sftp_stderr_.size());
+            sftp_stderr_.append(reinterpret_cast<const char*>(data.data()), take);
         }
         return replenish_window(*ch, data.size());
     }
@@ -1938,8 +2345,8 @@ bool SshTransport::handle_channel_packet(
             }
             if (ChannelState* ch = channel_for_id(lid)) {
                 ch->closed = true;
-                if (ch == &sftp_ch_) {
-                    // Send reciprocal close for SFTP without terminating the shell!
+                if (ch == &sftp_ch_ || ch == &tunnel_ch_) {
+                    // Send reciprocal close for SFTP / direct-tcpip tunnel without terminating the shell!
                     WireWriter cl(8);
                     cl.write_byte(Msg::ChannelClose);
                     cl.write_u32(ch->remote_id);
@@ -1980,21 +2387,29 @@ bool SshTransport::poll_channel(
     if (shell_ch_.closed || shell_ch_.eof) return false;
     if (!maybe_rekey(st, err_out)) return false;
 
-    const int ready = wait_readable(timeout_ms, st);
-    if (ready < 0) {
-        if (!st.stop_requested()) err_out = "Socket error.";
-        return false;
-    }
-    if (ready == 0) {
-        return true; // Idle timeout, still alive
+    if (deferred_rx_packets_.empty()) {
+        const int ready = wait_readable(timeout_ms, st);
+        if (ready < 0) {
+            if (!st.stop_requested()) err_out = "Socket error.";
+            return false;
+        }
+        if (ready == 0) {
+            return true; // Idle timeout, still alive
+        }
     }
 
-    // Drain up to 64 packets per poll iteration for burst throughput
+    // Drain up to 64 packets per poll iteration for burst throughput.
+    // Using recv_one_packet_filtered guarantees that idle transport packets (IGNORE / DEBUG /
+    // PING / GLOBAL_REQUEST / KEXINIT) never block waiting for a follow-up packet on an idle socket!
     for (int i = 0; i < 64 && !st.stop_requested() && !shell_ch_.closed; ++i) {
-        if (i > 0 && wait_readable(0, st) <= 0) break;
+        if (i > 0 && deferred_rx_packets_.empty() && wait_readable(0, st) <= 0) break;
         std::vector<uint8_t> pkt;
-        if (!recv_packet_filtered(pkt, 5000, st, err_out)) {
+        const auto res = recv_one_packet_filtered(pkt, 5000, st, err_out);
+        if (res == RecvPacketResult::Error) {
             return false;
+        }
+        if (res == RecvPacketResult::HandledTransport) {
+            continue;
         }
         if (!handle_channel_packet(pkt, &on_shell_data, on_sftp_data ? &on_sftp_data : nullptr, st, err_out)) {
             return false;

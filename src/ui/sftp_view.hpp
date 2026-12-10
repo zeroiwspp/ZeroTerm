@@ -9,10 +9,18 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace zt::ui {
+
+struct SftpContextTarget {
+    std::string remote_path;
+    std::string name;
+    bool is_dir = false;
+    bool navigable = false;
+};
 
 struct SftpCallbacks {
     std::function<void(const std::string& remote_dir)> on_navigate;
@@ -21,6 +29,7 @@ struct SftpCallbacks {
     std::function<void(const std::string& remote_path)> on_mkdir;
     std::function<void(const std::string& remote_path, bool is_dir)> on_delete;
     std::function<void(const std::string& old_path, const std::string& new_path)> on_rename;
+    std::function<void(const std::string& jump_target)> on_set_jump_target;
     std::function<void()> on_cancel_transfer;
     std::function<void()> on_close;
 };
@@ -33,6 +42,7 @@ public:
 
     void set_callbacks(SftpCallbacks cb) { cb_ = std::move(cb); }
     void set_host_label(std::string label) { host_label_ = std::move(label); }
+    void set_detected_jump_target(std::string target) { detected_jump_target_ = std::move(target); }
     void set_loading(bool loading) { loading_ = loading; }
 
     void apply_event(const SftpEvent& ev);
@@ -42,6 +52,7 @@ public:
     [[nodiscard]] bool has_text_focus() const noexcept { return focus_ != TextFocus::None; }
     [[nodiscard]] bool is_dragging_col() const noexcept { return drag_col_idx_ >= 0; }
     [[nodiscard]] bool is_over_col_divider(float x, float y) const noexcept;
+    [[nodiscard]] bool needs_animation_tick() const noexcept { return !status_text_.empty() && status_auto_fade_ && !status_is_error_; }
 
     void render(
         ID2D1HwndRenderTarget* target,
@@ -52,6 +63,9 @@ public:
         bool cursor_blink_on);
 
     bool on_mouse_down(float x, float y, bool is_double_click);
+    [[nodiscard]] std::optional<SftpContextTarget> hit_test_row_for_context(float x, float y);
+    void start_rename_prompt(const std::string& name, bool is_dir);
+    void start_delete_prompt(const std::string& name, bool is_dir);
     bool on_mouse_move(float x, float y);
     void on_mouse_up() noexcept { drag_col_idx_ = -1; }
     bool on_mouse_wheel(int wheel_delta);
@@ -82,6 +96,9 @@ private:
         RowDelete,
         TransferCancel,
         ColDivider,
+        JumpTargetBtn,
+        JumpResetBtn,
+        JumpToDetectedBtn,
     };
 
     struct HitRect {
@@ -102,15 +119,19 @@ private:
         Mkdir,
         Rename,
         DeleteConfirm,
+        JumpTarget,
     };
 
     void rebuild_filtered();
     void commit_text_focus();
     void execute_prompt_confirm();
+    void set_status(std::string msg, bool is_error, bool auto_fade) noexcept;
     std::string* active_text_buf() noexcept;
 
     SftpCallbacks cb_{};
     std::string host_label_;
+    std::string active_jump_target_;
+    std::string detected_jump_target_;
     std::string current_path_ = ".";
     std::string path_edit_;
     std::string filter_text_;
@@ -128,6 +149,8 @@ private:
     uint64_t transfer_total_ = 0;
     std::string status_text_;
     bool status_is_error_ = false;
+    bool status_auto_fade_ = false;
+    uint64_t status_set_tick_ = 0;
 
     // Inline prompt state (Mkdir / Rename / Delete confirmation)
     InlinePrompt prompt_kind_ = InlinePrompt::None;

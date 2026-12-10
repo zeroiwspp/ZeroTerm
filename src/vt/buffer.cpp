@@ -885,6 +885,10 @@ const Cell& TerminalBuffer::cell_at(int row, int col) const noexcept {
     return cells_[static_cast<size_t>(row) * static_cast<size_t>(cols_) + static_cast<size_t>(col)];
 }
 
+int TerminalBuffer::view_row_to_abs_line(int view_row) const noexcept {
+    return (modes_.alt_screen ? 0 : (sb_count_ - viewport_offset_)) + std::clamp(view_row, 0, rows_ - 1);
+}
+
 void TerminalBuffer::clear_selection() {
     if (selection_.active) {
         selection_.active = false;
@@ -893,7 +897,12 @@ void TerminalBuffer::clear_selection() {
 }
 
 void TerminalBuffer::start_selection(int view_row, int col) {
-    const int abs_line = (modes_.alt_screen ? 0 : (sb_count_ - viewport_offset_)) + std::clamp(view_row, 0, rows_ - 1);
+    start_selection_abs(view_row_to_abs_line(view_row), col);
+}
+
+void TerminalBuffer::start_selection_abs(int abs_line, int col) {
+    const int max_line = (modes_.alt_screen ? 0 : sb_count_) + rows_ - 1;
+    abs_line = std::clamp(abs_line, 0, std::max(0, max_line));
     col = std::clamp(col, 0, cols_ - 1);
     selection_.active = true;
     selection_.anchor = SelectionPoint{abs_line, col};
@@ -903,13 +912,31 @@ void TerminalBuffer::start_selection(int view_row, int col) {
 
 void TerminalBuffer::update_selection(int view_row, int col) {
     if (!selection_.active) return;
-    const int abs_line = (modes_.alt_screen ? 0 : (sb_count_ - viewport_offset_)) + std::clamp(view_row, 0, rows_ - 1);
+    const int abs_line = view_row_to_abs_line(view_row);
     col = std::clamp(col, 0, cols_ - 1);
     SelectionPoint next{abs_line, col};
     if (next != selection_.end) {
         selection_.end = next;
         mark_all_dirty();
     }
+}
+
+void TerminalBuffer::extend_selection(int view_row, int col) {
+    if (!selection_.active) return;
+    const SelectionPoint target{view_row_to_abs_line(view_row), std::clamp(col, 0, cols_ - 1)};
+    const auto [lo, hi] = selection_.ordered();
+    if (target < lo) {
+        // Shift+Click above existing selection: keep original end `hi` anchored so all marked text stays included!
+        selection_.anchor = hi;
+        selection_.end = target;
+    } else if (target > hi) {
+        // Shift+Click below existing selection: keep original start `lo` anchored!
+        selection_.anchor = lo;
+        selection_.end = target;
+    } else {
+        selection_.end = target;
+    }
+    mark_all_dirty();
 }
 
 void TerminalBuffer::select_word_at(int view_row, int col) {

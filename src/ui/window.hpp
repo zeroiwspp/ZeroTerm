@@ -233,6 +233,7 @@ private:
     void focus_adjacent_pane(int dx, int dy);
     void show_tab_context_menu(size_t tab_idx, float dip_x, float dip_y, POINT screen_pt);
     void show_new_tab_context_menu(float dip_x, float dip_y, POINT screen_pt);
+    void show_sftp_context_menu(uint64_t pane_id, const SftpContextTarget& target, float dip_x, float dip_y);
     void execute_context_menu_command(UINT cmd);
 
     Tab* active_tab() noexcept;
@@ -269,7 +270,10 @@ private:
     POINT sel_start_px_{};
     int sel_anchor_row_ = 0;
     int sel_anchor_col_ = 0;
+    int sel_anchor_abs_line_ = 0;
+    bool has_click_anchor_ = false;
     uint64_t selecting_pane_id_ = 0;
+    bool ui_anim_timer_active_ = false;
     DWORD last_click_tick_ = 0;
     int click_streak_ = 0;
     int last_click_row_ = -1;
@@ -298,6 +302,8 @@ private:
     bool mouse_tracking_leave_ = false;
     DragOverlay drag_overlay_{};
     ContextMenu context_menu_{};
+    uint64_t sftp_ctx_pane_id_ = 0;
+    SftpContextTarget sftp_ctx_target_{};
 };
 
 } // namespace zt::ui

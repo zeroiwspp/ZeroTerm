@@ -12,6 +12,7 @@ enum class BackdropStyle : uint8_t {
     None = 0,
     Mica = 1,
     Acrylic = 2,
+    MicaAlt = 3,
 };
 
 enum class BackgroundFit : uint8_t {
@@ -25,7 +26,8 @@ struct AppConfig {
     int cols = 120;
     int rows = 34;
     int padding = 8;
-    float opacity = 0.96f;
+    float opacity = 0.80f;
+    bool transparent_background = false;
     BackdropStyle backdrop = BackdropStyle::Mica;
     std::string title_format = "ZeroTerm";
     bool auto_restore_session = true;
@@ -41,6 +43,7 @@ struct AppConfig {
     CursorStyle cursor_style = CursorStyle::Block;
     bool cursor_blink = true;
     bool copy_on_select = false;
+    bool scroll_on_paste = true;
     bool allow_osc52_clipboard = false;
     std::string term = "xterm-256color";
 
