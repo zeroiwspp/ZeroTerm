@@ -190,7 +190,7 @@ private:
     static constexpr uint32_t kInitialLocalWindow = 2 * 1024 * 1024;
     static constexpr uint32_t kMaxLocalPacket = 32768;
     static constexpr uint32_t kMaxWirePacket = 262144;
-    static constexpr size_t kMaxAgentChannels = 16;
+    static constexpr size_t kMaxAgentChannels = 128;
     static constexpr size_t kMaxAgentFrameLen = 262144;
     static constexpr size_t kMaxDeferredPackets = 4096;
     static constexpr size_t kMaxDeferredBytes = 64u * 1024u * 1024u;

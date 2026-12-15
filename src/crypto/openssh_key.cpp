@@ -1006,58 +1006,70 @@ void WindowsSshAgent::close() noexcept {
 }
 
 bool WindowsSshAgent::exchange_pipe(std::span<const uint8_t> req, std::vector<uint8_t>& resp) {
-    if (!pipe_ || req.empty() || req.size() > 262144) return false;
-    HANDLE h = static_cast<HANDLE>(pipe_);
+    if (req.empty() || req.size() > 262144) return false;
 
     std::vector<uint8_t> frame;
     frame.reserve(4 + req.size());
     append_u32_be(frame, static_cast<uint32_t>(req.size()));
     frame.insert(frame.end(), req.begin(), req.end());
 
-    DWORD written = 0;
-    size_t sent = 0;
-    while (sent < frame.size()) {
-        if (!WriteFile(h, frame.data() + sent, static_cast<DWORD>(frame.size() - sent), &written, nullptr) || written == 0) {
-            CloseHandle(h);
-            pipe_ = nullptr;
-            return false;
+    // Retry once with a fresh pipe handle if a previously cached handle went stale or was reset by ssh-agent
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!pipe_) {
+            pipe_ = open_openssh_agent_pipe();
+            if (!pipe_) return false;
         }
-        sent += written;
-    }
+        HANDLE h = static_cast<HANDLE>(pipe_);
 
-    uint8_t len_buf[4]{};
-    size_t got = 0;
-    while (got < 4) {
-        DWORD n = 0;
-        if (!ReadFile(h, len_buf + got, static_cast<DWORD>(4 - got), &n, nullptr) || n == 0) {
-            CloseHandle(h);
-            pipe_ = nullptr;
-            return false;
+        bool io_ok = true;
+        DWORD written = 0;
+        size_t sent = 0;
+        while (sent < frame.size()) {
+            if (!WriteFile(h, frame.data() + sent, static_cast<DWORD>(frame.size() - sent), &written, nullptr) || written == 0) {
+                io_ok = false;
+                break;
+            }
+            sent += written;
         }
-        got += n;
-    }
-    const uint32_t rlen = (static_cast<uint32_t>(len_buf[0]) << 24) |
-                          (static_cast<uint32_t>(len_buf[1]) << 16) |
-                          (static_cast<uint32_t>(len_buf[2]) << 8) |
-                          static_cast<uint32_t>(len_buf[3]);
-    if (rlen == 0 || rlen > 262144) {
+
+        uint8_t len_buf[4]{};
+        size_t got = 0;
+        while (io_ok && got < 4) {
+            DWORD n = 0;
+            if (!ReadFile(h, len_buf + got, static_cast<DWORD>(4 - got), &n, nullptr) || n == 0) {
+                io_ok = false;
+                break;
+            }
+            got += n;
+        }
+
+        if (io_ok) {
+            const uint32_t rlen = (static_cast<uint32_t>(len_buf[0]) << 24) |
+                                  (static_cast<uint32_t>(len_buf[1]) << 16) |
+                                  (static_cast<uint32_t>(len_buf[2]) << 8) |
+                                  static_cast<uint32_t>(len_buf[3]);
+            if (rlen == 0 || rlen > 262144) {
+                io_ok = false;
+            } else {
+                resp.resize(rlen);
+                got = 0;
+                while (got < rlen) {
+                    DWORD n = 0;
+                    if (!ReadFile(h, resp.data() + got, static_cast<DWORD>(rlen - got), &n, nullptr) || n == 0) {
+                        io_ok = false;
+                        break;
+                    }
+                    got += n;
+                }
+            }
+        }
+
+        if (io_ok) return true;
+
         CloseHandle(h);
         pipe_ = nullptr;
-        return false;
     }
-
-    resp.resize(rlen);
-    got = 0;
-    while (got < rlen) {
-        DWORD n = 0;
-        if (!ReadFile(h, resp.data() + got, static_cast<DWORD>(rlen - got), &n, nullptr) || n == 0) {
-            CloseHandle(h);
-            pipe_ = nullptr;
-            return false;
-        }
-        got += n;
-    }
-    return true;
+    return false;
 }
 
 bool WindowsSshAgent::exchange_pageant(std::span<const uint8_t> req, std::vector<uint8_t>& resp) {
@@ -1128,8 +1140,9 @@ bool WindowsSshAgent::exchange_pageant(std::span<const uint8_t> req, std::vector
     cds.lpData = map_name_a;
 
     // Allow up to 30s for SIGN_REQUEST (supports Pageant confirm dialogs / KeePassXC / YubiKey touch)
-    const UINT timeout_ms = (req[0] == kAgentSignRequest) ? 30000u : 5000u;
-    const UINT smto_flags = (req[0] == kAgentSignRequest) ? SMTO_NORMAL : (SMTO_ABORTIFHUNG | SMTO_BLOCK);
+    // and 10s SMTO_NORMAL for identity queries so heavy parallel Ansible bursts don't falsely abort.
+    const UINT timeout_ms = (req[0] == kAgentSignRequest) ? 30000u : 10000u;
+    const UINT smto_flags = SMTO_NORMAL;
     DWORD_PTR send_res = 0;
     const LRESULT sent = SendMessageTimeoutW(
         hwnd, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),

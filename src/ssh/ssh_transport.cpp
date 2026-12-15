@@ -2309,6 +2309,31 @@ bool SshTransport::handle_channel_packet(
     case Msg::ChannelWindowAdjust: {
         uint32_t lid = 0, add = 0;
         if (rd.read_u32(lid) && rd.read_u32(add)) {
+            const ptrdiff_t aidx = find_agent_idx(lid);
+            if (aidx >= 0) {
+                auto& ac = agent_channels_[static_cast<size_t>(aidx)];
+                ac.ch.remote_window += add;
+                if (!ac.ch.queued_tx.empty()) {
+                    if (!send_data_on_channel(ac.ch, {}, st, err_out)) return false;
+                }
+                // If peer already sent EOF and all queued agent reply bytes just flushed, close cleanly now
+                if (ac.ch.eof && ac.ch.queued_tx.empty()) {
+                    if (!ac.ch.closed) {
+                        ac.ch.closed = true;
+                        WireWriter eof_pkt(8);
+                        eof_pkt.write_byte(Msg::ChannelEof);
+                        eof_pkt.write_u32(ac.ch.remote_id);
+                        (void)send_packet(eof_pkt.span(), st, err_out);
+
+                        WireWriter cl(8);
+                        cl.write_byte(Msg::ChannelClose);
+                        cl.write_u32(ac.ch.remote_id);
+                        (void)send_packet(cl.span(), st, err_out);
+                    }
+                    agent_channels_.erase(agent_channels_.begin() + aidx);
+                }
+                return true;
+            }
             if (ChannelState* ch = channel_for_id(lid)) {
                 ch->remote_window += add;
                 if (!ch->queued_tx.empty()) {
@@ -2321,6 +2346,30 @@ bool SshTransport::handle_channel_packet(
     case Msg::ChannelEof: {
         uint32_t lid = 0;
         if (rd.read_u32(lid)) {
+            // OpenSSH sshd sends SSH_MSG_CHANNEL_EOF when the remote client closes $SSH_AUTH_SOCK
+            // and waits for our EOF+CLOSE before sending SSH_MSG_CHANNEL_CLOSE. Completing the close
+            // immediately prevents leaked half-closed channels from exhausting kMaxAgentChannels!
+            const ptrdiff_t aidx = find_agent_idx(lid);
+            if (aidx >= 0) {
+                auto& ac = agent_channels_[static_cast<size_t>(aidx)];
+                ac.ch.eof = true;
+                if (ac.ch.queued_tx.empty()) {
+                    if (!ac.ch.closed) {
+                        ac.ch.closed = true;
+                        WireWriter eof_pkt(8);
+                        eof_pkt.write_byte(Msg::ChannelEof);
+                        eof_pkt.write_u32(ac.ch.remote_id);
+                        (void)send_packet(eof_pkt.span(), st, err_out);
+
+                        WireWriter cl(8);
+                        cl.write_byte(Msg::ChannelClose);
+                        cl.write_u32(ac.ch.remote_id);
+                        (void)send_packet(cl.span(), st, err_out);
+                    }
+                    agent_channels_.erase(agent_channels_.begin() + aidx);
+                }
+                return true;
+            }
             if (ChannelState* ch = channel_for_id(lid)) {
                 ch->eof = true;
             }

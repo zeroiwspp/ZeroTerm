@@ -6,7 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [Unreleased] — 2026-12-10
+## [0.3.0] — 2026-12-15
+
+### Fixed
+- **SSH Agent Forwarding channel leak under heavy Ansible runs**: Fixed half-closed `auth-agent@openssh.com` channels leaking on `SSH_MSG_CHANNEL_EOF` (previously filling all 16 channel slots after ~16 hosts and permanently breaking `ssh-add -l` / agent auth until reconnect). ZeroTerm now completes the RFC 4254 `EOF` + `CLOSE` handshake immediately once queued agent replies drain.
+- **High-concurrency agent forwarding reliability**: Raised the concurrent `auth-agent@openssh.com` channel cap from `16` to `128`, added automatic single-shot reconnect/retry when a cached Windows `openssh-ssh-agent` named pipe resets, and hardened Pageant `REQUEST_IDENTITIES` timeouts (`SMTO_NORMAL`, 10s) for parallel Ansible fork bursts.
+
+---
+
+## [0.2.0] — 2026-12-10
 
 ### Added
 - **Jumped-Host SFTP (Live Hop & `ProxyJump`)**
