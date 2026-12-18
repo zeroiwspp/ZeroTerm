@@ -200,3 +200,21 @@ ZT_TEST(vt_shift_click_extend_selection_up_and_down) {
     buf.extend_selection(2, 5); // down to "line-4"
     ZT_ASSERT_EQ(buf.selected_text(), std::string("line-2\r\nline-3\r\nline-4"));
 }
+
+ZT_TEST(vt_clear_inverse_on_ctrl_c_after_bracketed_paste) {
+    zt::TerminalBuffer buf(20, 4, 50);
+    zt::VtParser parser(buf);
+    // Simulate prompt + Bash 5.1 bracketed-paste reverse-video highlight (SGR 7)
+    parser.feed("user$ \x1b[7mecho pasted-cmd");
+    ZT_ASSERT((buf.cell_at(0, 6).attrs & zt::CellAttr::Inverse) != 0);
+    ZT_ASSERT((buf.cell_at(0, 10).attrs & zt::CellAttr::Inverse) != 0);
+
+    // Ctrl+C clears inverse highlight on the pasted line and pen
+    buf.clear_inverse_in_abs_range(0, buf.cursor_abs_line());
+    ZT_ASSERT((buf.cell_at(0, 6).attrs & zt::CellAttr::Inverse) == 0);
+    ZT_ASSERT((buf.cell_at(0, 10).attrs & zt::CellAttr::Inverse) == 0);
+
+    // Subsequent text printed after Ctrl+C must NOT inherit stuck Inverse
+    parser.feed("^C\r\nuser$ ");
+    ZT_ASSERT((buf.cell_at(1, 0).attrs & zt::CellAttr::Inverse) == 0);
+}

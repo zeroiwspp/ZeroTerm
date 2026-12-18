@@ -7,11 +7,15 @@
 #include "ui/sftp_view.hpp"
 #include "vt/buffer.hpp"
 
-#include <d2d1.h>
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <dcomp.h>
 #include <dwrite.h>
+#include <dxgi1_2.h>
 #include <windows.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -127,7 +131,7 @@ public:
   static constexpr float kPaneHeaderHeight = 24.0f;
   static constexpr float kSplitterThickness = 4.0f;
 
-  Renderer() = default;
+  Renderer();
   ~Renderer();
 
   Renderer(const Renderer &) = delete;
@@ -140,6 +144,7 @@ public:
   void set_dpi(float dpi);
   bool rebuild_fonts(const AppConfig &config);
   void update_background(const AppConfig &config);
+  void update_backdrop(const AppConfig &config);
 
   [[nodiscard]] RectF viewport_rect_dip() const noexcept;
 
@@ -193,6 +198,8 @@ public:
 
 private:
   bool ensure_device_resources();
+  bool bind_swap_chain_bitmap();
+  void apply_backdrop_visual();
   void discard_device_resources() noexcept;
 
   void draw_tab_bar(const AppConfig &config, const std::vector<TabVisual> &tabs,
@@ -221,9 +228,21 @@ private:
   uint32_t pixel_w_ = 1280;
   uint32_t pixel_h_ = 720;
 
-  ID2D1Factory *d2d_factory_ = nullptr;
+  ID2D1Factory1 *d2d_factory_ = nullptr;
   IDWriteFactory *dwrite_factory_ = nullptr;
-  ID2D1HwndRenderTarget *target_ = nullptr;
+  ID3D11Device *d3d_device_ = nullptr;
+  IDXGIDevice *dxgi_device_ = nullptr;
+  ID2D1Device *d2d_device_ = nullptr;
+  ID2D1DeviceContext *target_ = nullptr;
+  IDXGISwapChain1 *swap_chain_ = nullptr;
+  ID2D1Bitmap1 *backbuffer_bitmap_ = nullptr;
+  IDCompositionDevice *dcomp_device_ = nullptr;
+  IDCompositionTarget *dcomp_target_ = nullptr;
+  IDCompositionVisual *dcomp_visual_ = nullptr;
+  struct WinCompState;
+  std::unique_ptr<WinCompState> win_comp_;
+  bool backdrop_blur_enabled_ = false;
+  float backdrop_blur_radius_ = 16.0f;
   ID2D1SolidColorBrush *brush_ = nullptr;
   ID2D1Bitmap *bg_bitmap_ = nullptr;
 

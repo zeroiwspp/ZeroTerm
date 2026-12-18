@@ -36,7 +36,7 @@
 
 ### GPU-Accelerated UI & Terminal Emulation
 - **Direct2D + DirectWrite renderer** — Crisp ClearType text, 24-bit TrueColor, 256-color & 16-color palettes, wide/UTF-8 glyphs, lossless VT soft-reflow on resize, and draggable overlay scrollbars per pane.
-- **Modern Windows 11 chrome** — Frameless custom title bar with integrated tabs, rounded corners, Mica/Acrylic/Solid backdrops, 6 built-in dark themes (GitHub Dark, Tokyo Night, Catppuccin Mocha, Nord, Dracula, Midnight OLED), and optional local blurred background wallpapers.
+- **Modern Windows 11 chrome** — Frameless custom title bar with integrated tabs, rounded corners, transparent clear & live GPU Gaussian blur backdrops (`0–60 px`), 6 built-in dark themes (GitHub Dark, Tokyo Night, Catppuccin Mocha, Nord, Dracula, Midnight OLED), and optional local blurred background wallpapers.
 - **Theme-matched dialogs** — Native dark Direct2D modals for host key verification and password/passphrase prompts.
 
 ---
@@ -130,7 +130,7 @@ ZeroTerm/
 │   ├── security/    # Windows Credential Manager & known_hosts
 │   ├── config/      # Mini TOML parser, AppConfig, ProfileStore, SessionStore
 │   └── ui/          # Direct2D renderer, split-pane tree, Settings, SFTP drawer, dark dialogs
-└── tests/           # Self-contained zero-dependency unit test suite (23 tests)
+└── tests/           # Self-contained zero-dependency unit test suite (29 tests)
 ```
 
 ---

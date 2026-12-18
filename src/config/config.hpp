@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <unordered_map>
@@ -9,10 +10,8 @@
 namespace zt {
 
 enum class BackdropStyle : uint8_t {
-    None = 0,
-    Mica = 1,
-    Acrylic = 2,
-    MicaAlt = 3,
+    None = 0, // Clear (No Blur)
+    Blur = 1, // Clear (Blur) — hardware GPU Gaussian blur
 };
 
 enum class BackgroundFit : uint8_t {
@@ -28,7 +27,8 @@ struct AppConfig {
     int padding = 8;
     float opacity = 0.80f;
     bool transparent_background = false;
-    BackdropStyle backdrop = BackdropStyle::Mica;
+    BackdropStyle backdrop = BackdropStyle::None;
+    float backdrop_blur = 16.0f; // 0..60 px GPU Gaussian blur radius for Clear (Blur)
     std::string title_format = "ZeroTerm";
     bool auto_restore_session = true;
 
@@ -42,6 +42,7 @@ struct AppConfig {
     int scrollback_lines = 10000;
     CursorStyle cursor_style = CursorStyle::Block;
     bool cursor_blink = true;
+    bool mute_bell = false;
     bool copy_on_select = false;
     bool scroll_on_paste = true;
     bool allow_osc52_clipboard = false;

@@ -123,6 +123,8 @@ public:
 
     // Selection
     [[nodiscard]] int view_row_to_abs_line(int view_row) const noexcept;
+    [[nodiscard]] int cursor_abs_line() const noexcept { return (modes_.alt_screen ? 0 : sb_count_) + cursor_row_; }
+    void clear_inverse_in_abs_range(int abs_start, int abs_end) noexcept;
     void clear_selection();
     void start_selection(int view_row, int col);
     void start_selection_abs(int abs_line, int col);

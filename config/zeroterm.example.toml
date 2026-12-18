@@ -4,8 +4,10 @@
 cols = 120
 rows = 34
 padding = 8
-opacity = 0.96
-backdrop = "mica" # "none", "mica", "acrylic"
+opacity = 0.80
+transparent_background = false
+backdrop = "none" # "none" (Clear) or "blur" (Clear + GPU Gaussian blur)
+backdrop_blur = 16.0 # 0..60 px Gaussian blur radius when backdrop = "blur"
 title_format = "ZeroTerm"
 
 [font]

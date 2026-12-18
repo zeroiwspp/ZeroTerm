@@ -23,6 +23,7 @@ enum class SettingsCategory : uint8_t {
     Terminal = 3,
     SshSecurity = 4,
     Hotkeys = 5,
+    About = 6,
 };
 
 struct SettingsFonts {
@@ -40,7 +41,9 @@ struct SettingsCallbacks {
     std::function<std::string()> on_browse_image_file;
     std::function<void()> on_open_config_file;
     std::function<void()> on_open_config_folder;
+    std::function<void(std::wstring_view url)> on_open_url;
     std::function<std::string()> on_read_clipboard;
+    std::function<void(std::string_view text)> on_copy_clipboard;
     std::function<void()> on_repaint;
     std::function<bool(const std::string& name, const std::string& overwrite_id)> on_save_session;
     std::function<void(const std::string& session_id)> on_launch_session;
@@ -120,6 +123,8 @@ private:
         HotkeyConflictUnbindOther,
         HotkeyConflictCancel,
         HotkeyResetDefaults,
+        AboutOpenGitHub,
+        AboutCopySystemInfo,
     };
 
     enum class InputId : uint8_t {
@@ -138,6 +143,7 @@ private:
         NumFontSize,
         NumLineHeight,
         NumPadding,
+        NumBackdropBlur,
         NumWinOpacity,
         NumScrollback,
         NumKeepalive,
@@ -242,6 +248,15 @@ private:
         float w,
         const AppConfig& config,
         bool caret_on);
+
+    void draw_about_page(
+        ID2D1RenderTarget* rt,
+        ID2D1SolidColorBrush* brush,
+        const SettingsFonts& fonts,
+        float x,
+        float& y,
+        float w,
+        const AppConfig& config);
 
     // Reusable modern Direct2D controls
     void draw_section_header(

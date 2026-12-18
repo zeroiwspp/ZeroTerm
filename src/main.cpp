@@ -6,7 +6,9 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <commctrl.h>
+#include <DispatcherQueue.h>
 #include <objbase.h>
+#include <roapi.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -63,7 +65,23 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int ncmdshow) {
         return 1;
     }
 
-    (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const HRESULT hr_ro = RoInitialize(RO_INIT_SINGLETHREADED);
+    const bool used_ro = SUCCEEDED(hr_ro);
+    if (!used_ro) {
+        (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    }
+
+    // Create a single UI-thread DispatcherQueueController (required by Windows.UI.Composition
+    // for hardware GPU Gaussian backdrop blur across all ZeroTerm windows).
+    HMODULE h_core_msg = LoadLibraryW(L"CoreMessaging.dll");
+    PDISPATCHERQUEUECONTROLLER dq_ctrl = nullptr;
+    if (h_core_msg) {
+        using FnCreateDQC = HRESULT(WINAPI*)(DispatcherQueueOptions, PDISPATCHERQUEUECONTROLLER*);
+        if (auto fn = reinterpret_cast<FnCreateDQC>(GetProcAddress(h_core_msg, "CreateDispatcherQueueController"))) {
+            DispatcherQueueOptions dqo{sizeof(dqo), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE};
+            (void)fn(dqo, &dq_ctrl);
+        }
+    }
 
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
     InitCommonControlsEx(&icc);
@@ -77,7 +95,19 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int ncmdshow) {
         exit_code = wm.run_message_loop();
     }
 
-    CoUninitialize();
+    if (dq_ctrl) {
+        dq_ctrl->Release();
+        dq_ctrl = nullptr;
+    }
+    if (h_core_msg) {
+        FreeLibrary(h_core_msg);
+        h_core_msg = nullptr;
+    }
+    if (used_ro) {
+        RoUninitialize();
+    } else {
+        CoUninitialize();
+    }
     WSACleanup();
     return exit_code;
 }

@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.4.0] — 2026-12-18
+
+### Added
+- **Configurable GPU Glass Blur (`Clear (Blur)`)**:
+  - Replaced Windows 11 Mica / Mica Alt / Acrylic system backdrops with a zero-dependency, real-time hardware GPU Gaussian blur layer (`Windows.UI.Composition` `CreateBackdropBrush` + Direct2D `CLSID_D2D1GaussianBlur`) behind the premultiplied Direct2D swapchain.
+  - Added **`Clear (No Blur)`** and **`Clear (Blur)`** modes plus a live **`Backdrop blur`** radius control (`0–60 px`, 1 px steps up to 10 px, 2 px steps above, or click to type) and direct `0%–100%` **Background opacity** under **Settings → Appearance**.
+  - Pure theme tint with no milky Acrylic wash, identical blur when focused or unfocused, and 100% opaque crisp text on top. Legacy `"mica"` / `"mica_alt"` configs migrate cleanly to `"none"` and `"acrylic"` migrates to `"blur"`.
+- **Mute All Terminal Sounds**: Added a **Mute all terminal sounds** toggle (`mute_bell` in `config.toml`) under **Settings → Terminal** to silence terminal BEL (`0x07`) audio alerts.
+- **Settings → About Tab & Version `0.4.0`**:
+  - Added an **About** tab in Settings with quick actions (**GitHub**, **Copy System Info**, **Open config.toml**, **Data Folder**) and live build/runtime diagnostics (OS version & build, compiler, rendering/crypto stack, config path).
+  - Centralized version metadata (`0.4.0` / `SSH-2.0-ZeroTerm_0.4`) across CMake, executable `VERSIONINFO`, manifest, SSH client banner, and the cleaned-up `ZeroTerm v0.4` sidebar footer.
+
+### Fixed
+- **Stuck Paste Highlight on `Ctrl+C`**: Pressing `Ctrl+C` after pasting into shells with bracketed-paste reverse-video highlighting (such as Bash 5.1+) now strips the leftover highlight immediately instead of keeping it highlighted until screen clear or session reload.
+- **Transparent Backdrop Artifacts & DPI Manifest**: Switched to `WS_EX_NOREDIRECTIONBITMAP` with a DXGI 1.2 premultiplied composition swapchain, tightened DWM frame margins to eliminate ghost native caption buttons and gray maximize artifacts, and embedded a Windows 10/11 `PerMonitorV2` DPI application manifest (`src/zeroterm.manifest`).
+
+---
+
 ## [0.3.0] — 2026-12-15
 
 ### Fixed

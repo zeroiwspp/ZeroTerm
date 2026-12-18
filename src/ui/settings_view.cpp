@@ -1,6 +1,7 @@
 #include "ui/settings_view.hpp"
 #include "ui/input.hpp"
 #include "core/utf8.hpp"
+#include "core/version.hpp"
 #include "crypto/cng.hpp"
 #include "pty/conpty_session.hpp"
 
@@ -157,11 +158,9 @@ const wchar_t* auth_method_display(AuthMethod m) noexcept {
 
 const wchar_t* backdrop_display(BackdropStyle b) noexcept {
     switch (b) {
-    case BackdropStyle::Mica:    return L"Windows 11 Mica";
-    case BackdropStyle::MicaAlt: return L"Windows 11 Mica Alt";
-    case BackdropStyle::Acrylic: return L"Windows 11 Acrylic";
+    case BackdropStyle::Blur: return L"Clear (Blur)";
     case BackdropStyle::None:
-    default:                     return L"Clear (No Blur)";
+    default:                  return L"Clear (No Blur)";
     }
 }
 
@@ -191,6 +190,7 @@ constexpr int kToggleAllowOsc52 = 4;
 constexpr int kToggleAutoRestoreSession = 5;
 constexpr int kToggleScrollOnPaste = 6;
 constexpr int kToggleTransparentBg = 7;
+constexpr int kToggleMuteBell = 8;
 
 constexpr int kEnumBackdrop = 1;
 constexpr int kEnumCursorStyle = 2;
@@ -209,6 +209,7 @@ constexpr int kStepBgOpacityDec = 22, kStepBgOpacityInc = 23;
 constexpr int kStepBgBrightnessDec = 24, kStepBgBrightnessInc = 25;
 constexpr int kStepBgBlurDec = 26, kStepBgBlurInc = 27;
 constexpr int kStepWinOpacityDec = 28, kStepWinOpacityInc = 29;
+constexpr int kStepBackdropBlurDec = 30, kStepBackdropBlurInc = 31;
 
 struct HotkeyRowDef {
     const char* key;
@@ -239,6 +240,75 @@ std::string hotkey_short_label(std::string_view key) {
         if (key == r.key) return r.short_name;
     }
     return std::string(key);
+}
+
+const std::string& runtime_os_description() {
+    static const std::string kDesc = []() {
+        std::string arch = "x64";
+#if defined(_M_ARM64)
+        arch = "ARM64";
+#elif defined(_M_IX86)
+        arch = "x86";
+#endif
+        using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+        if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+            auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"));
+            if (fn) {
+                OSVERSIONINFOW vi{};
+                vi.dwOSVersionInfoSize = sizeof(vi);
+                if (fn(&vi) == 0) {
+                    const char* os_name = "Windows";
+                    if (vi.dwMajorVersion >= 10 && vi.dwBuildNumber >= 22000) {
+                        os_name = "Windows 11";
+                    } else if (vi.dwMajorVersion >= 10) {
+                        os_name = "Windows 10";
+                    }
+                    return std::string(os_name) + " (Build " + std::to_string(vi.dwBuildNumber) + ") · " + arch;
+                }
+            }
+        }
+        return std::string("Windows · ") + arch;
+    }();
+    return kDesc;
+}
+
+const std::string& runtime_build_description() {
+    static const std::string kBuild = []() {
+        std::string out =
+#ifdef _DEBUG
+            "Debug";
+#else
+            "Release";
+#endif
+#ifdef _MSC_VER
+        const int major = _MSC_VER / 100;
+        const int minor = _MSC_VER % 100;
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), " · MSVC %d.%02d · C++20", major, minor);
+        out += buf;
+#else
+        out += " · C++20";
+#endif
+        out += " · ";
+        out += __DATE__;
+        return out;
+    }();
+    return kBuild;
+}
+
+std::string build_system_info_clipboard_text() {
+    std::string out;
+    out += "ZeroTerm v";
+    out += kAppVersionFull;
+    out += " (";
+    out += kSshClientBanner;
+    out += ")\n";
+    out += "OS:       " + runtime_os_description() + "\n";
+    out += "Build:    " + runtime_build_description() + "\n";
+    out += "Renderer: Direct2D 1.1 / DirectWrite / Windows.UI.Composition\n";
+    out += "Crypto:   Windows CNG / RFC 7748 / RFC 8032 / RFC 8439\n";
+    out += "Config:   " + wide_to_utf8(ConfigManager::config_path().wstring()) + "\n";
+    return out;
 }
 
 } // namespace
@@ -414,6 +484,12 @@ void SettingsView::draw_sidebar_icon(
         rt->DrawLine(D2D1::Point2F(cx - 4.5f, cy - 1.2f), D2D1::Point2F(cx + 4.5f, cy - 1.2f), brush, 1.2f);
         rt->DrawLine(D2D1::Point2F(cx - 3.5f, cy + 2.0f), D2D1::Point2F(cx + 3.5f, cy + 2.0f), brush, 1.2f);
         break;
+    case SettingsCategory::About:
+        // Circled info "i" icon
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.8f, 6.8f), brush, 1.3f);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - 2.7f), 1.05f, 1.05f), brush);
+        rt->DrawLine(D2D1::Point2F(cx, cy - 0.3f), D2D1::Point2F(cx, cy + 3.6f), brush, 1.5f);
+        break;
     }
 }
 
@@ -423,8 +499,13 @@ void SettingsView::draw_sidebar(
     const SettingsFonts& fonts,
     D2D1_RECT_F sidebar_rc,
     const AppConfig& config) {
-    // Subtle translucent/elevated sidebar background (harmonizes with OS transparency or wallpaper)
-    const float sb_alpha = (config.transparent_background || !config.background_image.empty()) ? 0.72f : 0.96f;
+    // Subtle translucent/elevated sidebar background (harmonizes with OS backdrop or wallpaper)
+    float sb_alpha = 0.96f;
+    if (config.transparent_background) {
+        sb_alpha = std::clamp(config.opacity * 0.55f + 0.22f, 0.22f, 0.80f);
+    } else if (!config.background_image.empty()) {
+        sb_alpha = 0.72f;
+    }
     brush->SetColor(to_d2d(config.colors.tab_bar_bg, sb_alpha));
     rt->FillRectangle(sidebar_rc, brush);
 
@@ -443,6 +524,7 @@ void SettingsView::draw_sidebar(
         {SettingsCategory::Terminal,    L"Terminal"},
         {SettingsCategory::SshSecurity, L"SSH & Security"},
         {SettingsCategory::Hotkeys,     L"Hotkeys"},
+        {SettingsCategory::About,       L"About"},
     };
 
     float y = sidebar_rc.top + 18.0f;
@@ -476,13 +558,20 @@ void SettingsView::draw_sidebar(
         y += 42.0f;
     }
 
-    // Bottom version caption
-    brush->SetColor(to_d2d(config.colors.tab_inactive_fg, 0.6f));
-    const std::wstring ver = L"ZeroTerm v0.1 · 0 third-party deps";
+    // Bottom version caption (clickable shortcut to About)
+    const D2D1_RECT_F ver_rc = D2D1::RectF(sidebar_rc.left + 12.0f, sidebar_rc.bottom - 36.0f, sidebar_rc.right - 12.0f, sidebar_rc.bottom - 10.0f);
+    const bool ver_hov = pt_in_rect(hover_x_, hover_y_, ver_rc);
+    if (ver_hov) {
+        brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(ver_rc, 5.0f, 5.0f), brush);
+    }
+    brush->SetColor(ver_hov ? to_d2d(config.colors.foreground, 0.9f) : to_d2d(config.colors.tab_inactive_fg, 0.65f));
+    const std::wstring ver = std::wstring(L"ZeroTerm v") + kAppVersionW;
     rt->DrawTextW(
         ver.c_str(), static_cast<UINT32>(ver.size()), fonts.sub,
-        D2D1::RectF(sidebar_rc.left + 16.0f, sidebar_rc.bottom - 34.0f, sidebar_rc.right - 12.0f, sidebar_rc.bottom - 10.0f),
+        D2D1::RectF(ver_rc.left + 6.0f, ver_rc.top, ver_rc.right - 6.0f, ver_rc.bottom),
         brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    hits_.push_back({ver_rc, HitKind::Category, static_cast<int>(SettingsCategory::About), {}});
 }
 
 void SettingsView::draw_section_header(
@@ -1079,16 +1168,21 @@ void SettingsView::draw_appearance_page(
                      buf, InputId::NumPadding, kStepPaddingDec, kStepPaddingInc, caret_on, config);
 
     draw_toggle_row(rt, brush, fonts, x, y, w, L"Transparent background (OS backdrop)",
-                    L"Let the Windows desktop / Mica / Acrylic backdrop show through the terminal",
+                    L"Let windows and desktop behind ZeroTerm show through (text stays 100% sharp)",
                     config.transparent_background, kToggleTransparentBg, config);
 
     draw_pill_row(rt, brush, fonts, x, y, w, L"Backdrop style",
-                  L"OS backdrop material when transparent (Mica samples desktop wallpaper, Acrylic blurs behind)",
+                  L"Sharp transparent glass or hardware GPU Gaussian blur behind the window",
                   backdrop_display(config.backdrop), kEnumBackdrop, config);
+
+    std::swprintf(buf, 32, L"%.0f px", config.backdrop_blur);
+    draw_stepper_row(rt, brush, fonts, x, y, w, L"Backdrop blur",
+                     L"GPU Gaussian blur strength when using Clear (Blur) (0–60 px)",
+                     buf, InputId::NumBackdropBlur, kStepBackdropBlurDec, kStepBackdropBlurInc, caret_on, config);
 
     std::swprintf(buf, 32, L"%.0f%%", config.opacity * 100.0f);
     draw_stepper_row(rt, brush, fonts, x, y, w, L"Background opacity",
-                     L"Theme tint over OS backdrop when transparent (0% = pure glass, Clear min 30%)",
+                     L"Theme tint over OS background when transparent (0% = pure glass, 100% = solid)",
                      buf, InputId::NumWinOpacity, kStepWinOpacityDec, kStepWinOpacityInc, caret_on, config);
 
     draw_pill_row(rt, brush, fonts, x, y, w, L"Cursor shape", L"Default visual cursor indicator",
@@ -1215,6 +1309,10 @@ void SettingsView::draw_terminal_page(
     draw_toggle_row(rt, brush, fonts, x, y, w, L"Cursor blink",
                     L"Blink the active terminal cursor when window is focused",
                     config.cursor_blink, kToggleCursorBlink, config);
+
+    draw_toggle_row(rt, brush, fonts, x, y, w, L"Mute all terminal sounds",
+                    L"Silence terminal bell (BEL) alerts across all tabs and panes",
+                    config.mute_bell, kToggleMuteBell, config);
 
     y += 12.0f;
     draw_section_header(rt, brush, fonts, x, y, w, L"Clipboard & Selection", config);
@@ -1417,6 +1515,162 @@ void SettingsView::draw_hotkeys_page(
     y += 48.0f;
 }
 
+void SettingsView::draw_about_page(
+    ID2D1RenderTarget* rt,
+    ID2D1SolidColorBrush* brush,
+    const SettingsFonts& fonts,
+    float x,
+    float& y,
+    float w,
+    const AppConfig& config) {
+    draw_section_header(rt, brush, fonts, x, y, w, L"About", config);
+
+    // ---- 1. Hero Card ----
+    {
+        const float card_alpha = config.transparent_background
+            ? std::clamp(config.opacity * 0.60f + 0.25f, 0.30f, 0.88f)
+            : 0.88f;
+        const bool compact_btns = (w < 560.0f);
+        const float hero_h = compact_btns ? 174.0f : 138.0f;
+        const D2D1_RECT_F card = D2D1::RectF(x, y, x + w, y + hero_h);
+        brush->SetColor(to_d2d(config.colors.tab_bar_bg, card_alpha));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(card, 10.0f, 10.0f), brush);
+        brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 10.0f, 10.0f), brush, 1.0f);
+
+        // Vector ">_" ZeroTerm emblem badge
+        const D2D1_RECT_F logo_rc = D2D1::RectF(x + 20.0f, y + 20.0f, x + 76.0f, y + 76.0f);
+        brush->SetColor(to_d2d(config.colors.accent, 0.16f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(logo_rc, 12.0f, 12.0f), brush);
+        brush->SetColor(to_d2d(config.colors.accent, 0.55f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(logo_rc, 12.0f, 12.0f), brush, 1.4f);
+
+        const float lcx = (logo_rc.left + logo_rc.right) * 0.5f;
+        const float lcy = (logo_rc.top + logo_rc.bottom) * 0.5f;
+        brush->SetColor(to_d2d(config.colors.accent));
+        rt->DrawLine(D2D1::Point2F(lcx - 13.0f, lcy - 8.5f), D2D1::Point2F(lcx - 3.0f, lcy), brush, 2.4f);
+        rt->DrawLine(D2D1::Point2F(lcx - 13.0f, lcy + 8.5f), D2D1::Point2F(lcx - 3.0f, lcy), brush, 2.4f);
+        rt->DrawLine(D2D1::Point2F(lcx + 2.0f, lcy + 8.5f), D2D1::Point2F(lcx + 14.0f, lcy + 8.5f), brush, 2.4f);
+
+        // Title + Version Pill
+        const float tx = x + 94.0f;
+        brush->SetColor(to_d2d(config.colors.foreground));
+        rt->DrawTextW(L"ZeroTerm", 8, fonts.heading, D2D1::RectF(tx, y + 18.0f, tx + 115.0f, y + 48.0f), brush);
+
+        const D2D1_RECT_F badge_rc = D2D1::RectF(tx + 106.0f, y + 23.0f, tx + 162.0f, y + 45.0f);
+        brush->SetColor(to_d2d(config.colors.accent, 0.18f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(badge_rc, 11.0f, 11.0f), brush);
+        brush->SetColor(to_d2d(config.colors.accent, 0.55f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(badge_rc, 11.0f, 11.0f), brush, 1.0f);
+        const std::wstring vpill = std::wstring(L"v") + kAppVersionW;
+        brush->SetColor(to_d2d(config.colors.accent));
+        draw_centered_text(rt, vpill, fonts.body_bold, badge_rc, brush);
+
+        brush->SetColor(to_d2d(config.colors.tab_inactive_fg));
+        const std::wstring tagline = L"Native Windows SSH-2, SFTP & Terminal Client";
+        rt->DrawTextW(tagline.c_str(), static_cast<UINT32>(tagline.size()), fonts.body,
+                      D2D1::RectF(tx, y + 50.0f, x + w - 20.0f, y + 72.0f), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        // Quick action buttons
+        const float bx0 = x + 20.0f;
+        const float by0 = y + 90.0f;
+        const float btn_h = 32.0f;
+        if (!compact_btns) {
+            draw_button(rt, brush, fonts, D2D1::RectF(bx0, by0, bx0 + 112.0f, by0 + btn_h),
+                        L"GitHub", true, false, HitKind::AboutOpenGitHub, 0, {}, config);
+            draw_button(rt, brush, fonts, D2D1::RectF(bx0 + 122.0f, by0, bx0 + 270.0f, by0 + btn_h),
+                        L"Copy System Info", false, false, HitKind::AboutCopySystemInfo, 0, {}, config);
+            draw_button(rt, brush, fonts, D2D1::RectF(bx0 + 280.0f, by0, bx0 + 418.0f, by0 + btn_h),
+                        L"Open config.toml", false, false, HitKind::OpenConfigFile, 0, {}, config);
+            draw_button(rt, brush, fonts, D2D1::RectF(bx0 + 428.0f, by0, bx0 + 540.0f, by0 + btn_h),
+                        L"Data Folder", false, false, HitKind::OpenConfigFolder, 0, {}, config);
+        } else {
+            const float half = (w - 50.0f) * 0.5f;
+            draw_button(rt, brush, fonts, D2D1::RectF(bx0, by0, bx0 + half, by0 + btn_h),
+                        L"GitHub", true, false, HitKind::AboutOpenGitHub, 0, {}, config);
+            draw_button(rt, brush, fonts, D2D1::RectF(bx0 + half + 10.0f, by0, bx0 + half * 2.0f + 10.0f, by0 + btn_h),
+                        L"Copy System Info", false, false, HitKind::AboutCopySystemInfo, 0, {}, config);
+            const float by1 = by0 + btn_h + 8.0f;
+            draw_button(rt, brush, fonts, D2D1::RectF(bx0, by1, bx0 + half, by1 + btn_h),
+                        L"Open config.toml", false, false, HitKind::OpenConfigFile, 0, {}, config);
+            draw_button(rt, brush, fonts, D2D1::RectF(bx0 + half + 10.0f, by1, bx0 + half * 2.0f + 10.0f, by1 + btn_h),
+                        L"Data Folder", false, false, HitKind::OpenConfigFolder, 0, {}, config);
+        }
+
+        y += hero_h + 16.0f;
+    }
+
+    if (const float t_alpha = current_toast_alpha(); t_alpha > 0.01f) {
+        const std::wstring wt = utf8_to_wide(toast_msg_);
+        brush->SetColor(to_d2d(config.colors.accent, t_alpha));
+        rt->DrawTextW(wt.c_str(), static_cast<UINT32>(wt.size()), fonts.sub,
+                      D2D1::RectF(x, y, x + w, y + 22.0f), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        y += 28.0f;
+    }
+
+    // ---- 2. Build & Runtime Details Card ----
+    {
+        brush->SetColor(to_d2d(config.colors.tab_inactive_fg));
+        rt->DrawTextW(L"BUILD & RUNTIME", 15, fonts.sub, D2D1::RectF(x, y, x + w, y + 20.0f), brush);
+        y += 26.0f;
+
+        struct InfoRow {
+            const wchar_t* label;
+            std::wstring value;
+            bool mono;
+        };
+        const std::wstring ver_val = std::wstring(kAppVersionFullW) + L"  (" + utf8_to_wide(kSshClientBanner) + L")";
+        const std::array<InfoRow, 6> rows = {{
+            {L"Version",       ver_val, true},
+            {L"Platform",      utf8_to_wide(runtime_os_description()), false},
+            {L"Build",         utf8_to_wide(runtime_build_description()), false},
+            {L"Rendering",     L"Direct2D 1.1 · DirectWrite · Windows.UI.Composition", false},
+            {L"Cryptography",  L"Windows CNG · Curve25519 · Ed25519 · ChaCha20-Poly1305", false},
+            {L"Configuration", ConfigManager::config_path().wstring(), true},
+        }};
+
+        constexpr float kRowH = 38.0f;
+        const float card_h = kRowH * static_cast<float>(rows.size()) + 8.0f;
+        const float card_alpha = config.transparent_background
+            ? std::clamp(config.opacity * 0.55f + 0.22f, 0.26f, 0.84f)
+            : 0.78f;
+        const D2D1_RECT_F card = D2D1::RectF(x, y, x + w, y + card_h);
+        brush->SetColor(to_d2d(config.colors.tab_bar_bg, card_alpha));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(card, 8.0f, 8.0f), brush);
+        brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f));
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(card, 8.0f, 8.0f), brush, 1.0f);
+
+        float ry = y + 4.0f;
+        const float label_w = 148.0f;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            brush->SetColor(to_d2d(config.colors.tab_inactive_fg));
+            rt->DrawTextW(rows[i].label, static_cast<UINT32>(std::wcslen(rows[i].label)), fonts.body,
+                          D2D1::RectF(x + 16.0f, ry, x + 16.0f + label_w, ry + kRowH),
+                          brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+            brush->SetColor(to_d2d(config.colors.foreground));
+            rt->DrawTextW(rows[i].value.c_str(), static_cast<UINT32>(rows[i].value.size()),
+                          rows[i].mono ? fonts.mono : fonts.body,
+                          D2D1::RectF(x + 16.0f + label_w, ry, x + w - 16.0f, ry + kRowH),
+                          brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+            if (i + 1 < rows.size()) {
+                brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f));
+                rt->FillRectangle(D2D1::RectF(x + 16.0f, ry + kRowH - 1.0f, x + w - 16.0f, ry + kRowH), brush);
+            }
+            ry += kRowH;
+        }
+        y += card_h + 20.0f;
+    }
+
+    // ---- 3. Subtle Copyright Footer ----
+    brush->SetColor(to_d2d(config.colors.tab_inactive_fg, 0.65f));
+    const std::wstring footer = L"Copyright © 2026 ZeroTerm · Native C++20 for Windows";
+    rt->DrawTextW(footer.c_str(), static_cast<UINT32>(footer.size()), fonts.sub,
+                  D2D1::RectF(x, y, x + w, y + 22.0f), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    y += 28.0f;
+}
+
 void SettingsView::draw_sessions_page(
     ID2D1RenderTarget* rt,
     ID2D1SolidColorBrush* brush,
@@ -1613,6 +1867,9 @@ void SettingsView::render(
     case SettingsCategory::Hotkeys:
         draw_hotkeys_page(rt, brush, fonts, start_x, y, col_w, config, caret_on);
         break;
+    case SettingsCategory::About:
+        draw_about_page(rt, brush, fonts, start_x, y, col_w, config);
+        break;
     }
 
     const float total_h = (y - start_y) + 48.0f;
@@ -1715,8 +1972,8 @@ void SettingsView::open_dropdown_for(int dropdown_id, D2D1_RECT_F anchor, const 
     dropdown_.selected_index = 0;
 
     if (dropdown_id == kEnumBackdrop) {
-        dropdown_.options = {L"Clear (No Blur)", L"Windows 11 Mica", L"Windows 11 Acrylic", L"Windows 11 Mica Alt"};
-        dropdown_.selected_index = static_cast<int>(config.backdrop);
+        dropdown_.options = {L"Clear (No Blur)", L"Clear (Blur)"};
+        dropdown_.selected_index = (config.backdrop == BackdropStyle::Blur) ? 1 : 0;
     } else if (dropdown_id == kEnumCursorStyle) {
         dropdown_.options = {L"Block", L"Beam (Bar)", L"Underline"};
         dropdown_.selected_index = static_cast<int>(config.cursor_style);
@@ -1770,7 +2027,15 @@ void SettingsView::apply_dropdown_selection(
     const SettingsCallbacks& cb) {
     dropdown_.open = false;
     if (dropdown_id == kEnumBackdrop) {
-        config.backdrop = static_cast<BackdropStyle>(std::clamp(option_idx, 0, 3));
+        config.backdrop = (option_idx == 1) ? BackdropStyle::Blur : BackdropStyle::None;
+        // Choosing Clear (Blur) enables transparency and nudges near-opaque values
+        // so the GPU blur is immediately visible.
+        if (config.backdrop == BackdropStyle::Blur) {
+            config.transparent_background = true;
+            if (config.opacity > 0.90f) {
+                config.opacity = 0.65f;
+            }
+        }
         if (cb.on_config_changed) cb.on_config_changed();
     } else if (dropdown_id == kEnumCursorStyle) {
         config.cursor_style = static_cast<CursorStyle>(std::clamp(option_idx, 0, 2));
@@ -1811,6 +2076,7 @@ bool SettingsView::is_numeric_input(InputId id) noexcept {
     case InputId::NumFontSize:
     case InputId::NumLineHeight:
     case InputId::NumPadding:
+    case InputId::NumBackdropBlur:
     case InputId::NumWinOpacity:
     case InputId::NumScrollback:
     case InputId::NumKeepalive:
@@ -1834,6 +2100,7 @@ void SettingsView::begin_numeric_edit(InputId id, const AppConfig& config) {
     case InputId::NumFontSize:     std::snprintf(buf, sizeof(buf), "%.1f", config.font_size); break;
     case InputId::NumLineHeight:   std::snprintf(buf, sizeof(buf), "%.2f", config.line_height); break;
     case InputId::NumPadding:      std::snprintf(buf, sizeof(buf), "%d", config.padding); break;
+    case InputId::NumBackdropBlur: std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(std::lround(config.backdrop_blur))); break;
     case InputId::NumWinOpacity:   std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(std::lround(config.opacity * 100.0f))); break;
     case InputId::NumScrollback:   std::snprintf(buf, sizeof(buf), "%d", config.scrollback_lines); break;
     case InputId::NumKeepalive:    std::snprintf(buf, sizeof(buf), "%d", config.keepalive_interval_sec); break;
@@ -1862,6 +2129,11 @@ void SettingsView::commit_numeric_edit(AppConfig& config, const SettingsCallback
             config.line_height = std::clamp(std::stof(num_edit_buf_), 0.85f, 2.2f);
         } else if (id == InputId::NumPadding) {
             config.padding = std::clamp(std::stoi(num_edit_buf_), 0, 48);
+        } else if (id == InputId::NumBackdropBlur) {
+            config.backdrop_blur = std::clamp(std::stof(num_edit_buf_), 0.0f, 60.0f);
+            if (config.backdrop_blur > 0.0f && config.transparent_background && config.backdrop == BackdropStyle::None) {
+                config.backdrop = BackdropStyle::Blur;
+            }
         } else if (id == InputId::NumWinOpacity) {
             config.opacity = std::clamp(std::stof(num_edit_buf_) / 100.0f, 0.0f, 1.0f);
         } else if (id == InputId::NumScrollback) {
@@ -1954,11 +2226,12 @@ bool SettingsView::on_mouse_down(
             else if (it->param == kToggleScrollOnPaste) config.scroll_on_paste = !config.scroll_on_paste;
             else if (it->param == kToggleTransparentBg) {
                 config.transparent_background = !config.transparent_background;
-                // Ensure the OS backdrop is immediately visible when turning transparency on from an opaque default
-                if (config.transparent_background && config.opacity > 0.92f) {
-                    config.opacity = 0.78f;
+                // Ensure transparency is immediately visible when turning it on from a near-opaque value
+                if (config.transparent_background && config.opacity > 0.90f) {
+                    config.opacity = (config.backdrop == BackdropStyle::Blur) ? 0.65f : 0.70f;
                 }
             }
+            else if (it->param == kToggleMuteBell) config.mute_bell = !config.mute_bell;
             if (cb.on_config_changed) cb.on_config_changed();
             return true;
 
@@ -1988,6 +2261,22 @@ bool SettingsView::on_mouse_down(
             case kStepBgBlurInc:       config.background_blur = std::clamp(config.background_blur + 2.0f, 0.0f, 40.0f); break;
             case kStepWinOpacityDec:   config.opacity = std::clamp(std::round((config.opacity - 0.05f) * 100.0f) / 100.0f, 0.0f, 1.0f); break;
             case kStepWinOpacityInc:   config.opacity = std::clamp(std::round((config.opacity + 0.05f) * 100.0f) / 100.0f, 0.0f, 1.0f); break;
+            case kStepBackdropBlurDec: {
+                const float step = (config.backdrop_blur <= 10.0f) ? 1.0f : 2.0f;
+                config.backdrop_blur = std::clamp(config.backdrop_blur - step, 0.0f, 60.0f);
+                if (config.backdrop_blur > 0.0f && config.transparent_background && config.backdrop == BackdropStyle::None) {
+                    config.backdrop = BackdropStyle::Blur;
+                }
+                break;
+            }
+            case kStepBackdropBlurInc: {
+                const float step = (config.backdrop_blur < 10.0f) ? 1.0f : 2.0f;
+                config.backdrop_blur = std::clamp(config.backdrop_blur + step, 0.0f, 60.0f);
+                if (config.backdrop_blur > 0.0f && config.transparent_background && config.backdrop == BackdropStyle::None) {
+                    config.backdrop = BackdropStyle::Blur;
+                }
+                break;
+            }
             default: break;
             }
             if (cb.on_config_changed) cb.on_config_changed();
@@ -2216,6 +2505,17 @@ bool SettingsView::on_mouse_down(
             hotkey_status_is_warn_ = false;
             if (cb.on_config_changed) cb.on_config_changed();
             return true;
+
+        case HitKind::AboutOpenGitHub:
+            if (cb.on_open_url) cb.on_open_url(kRepoUrlW);
+            return true;
+
+        case HitKind::AboutCopySystemInfo:
+            if (cb.on_copy_clipboard) {
+                cb.on_copy_clipboard(build_system_info_clipboard_text());
+                set_toast("Copied system & build info to clipboard.");
+            }
+            return true;
         }
     }
 
@@ -2265,6 +2565,7 @@ std::string* SettingsView::active_plain_input(AppConfig& config) noexcept {
     case InputId::NumFontSize:
     case InputId::NumLineHeight:
     case InputId::NumPadding:
+    case InputId::NumBackdropBlur:
     case InputId::NumWinOpacity:
     case InputId::NumScrollback:
     case InputId::NumKeepalive:

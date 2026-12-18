@@ -248,7 +248,7 @@ void SftpView::execute_prompt_confirm() {
   }
 }
 
-void SftpView::render(ID2D1HwndRenderTarget *target,
+void SftpView::render(ID2D1RenderTarget *target,
                       ID2D1SolidColorBrush *brush, const SettingsFonts &fonts,
                       D2D1_RECT_F bounds, const AppConfig &config,
                       bool cursor_blink_on) {
@@ -272,10 +272,10 @@ void SftpView::render(ID2D1HwndRenderTarget *target,
   target->PushAxisAlignedClip(bounds, D2D1_ANTIALIAS_MODE_ALIASED);
 
   // Drawer panel surface (sleek dark surface with crisp left accent-neutral
-  // hairline; softly translucent when OS DWM backdrop transparency is active)
+  // hairline; softly translucent when OS backdrop transparency is active)
   const float panel_alpha =
-      (config.transparent_background && config.backdrop != BackdropStyle::None)
-          ? std::clamp(config.opacity * 0.78f + 0.18f, 0.35f, 0.95f)
+      config.transparent_background
+          ? std::clamp(config.opacity * 0.72f + 0.22f, 0.26f, 0.94f)
           : 0.97f;
   brush->SetColor(to_d2d(config.colors.tab_bar_bg, panel_alpha));
   target->FillRectangle(bounds, brush);

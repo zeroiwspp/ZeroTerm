@@ -26,14 +26,12 @@ constexpr UINT WM_ZT_SFTP_EVENT = WM_APP + 5;
 constexpr UINT_PTR kTimerBlink = 1;
 constexpr UINT_PTR kTimerSftpAnim = 2;
 
+constexpr DWORD kDwmwaUseHostBackdropBrush = 17;
 constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmwaWindowCornerPreference = 33;
 constexpr DWORD kDwmwaSystemBackdropType = 38;
 constexpr DWORD kDwmwcpRound = 2;
 constexpr int kDwmSbtNone = 1;
-constexpr int kDwmSbtMainWindow = 2;      // Mica
-constexpr int kDwmSbtTransientWindow = 3; // Acrylic
-constexpr int kDwmSbtTabbedWindow = 4;    // Mica Alt (rich OS wallpaper)
 
 constexpr UINT IDM_TAB_DUPLICATE = 2001;
 constexpr UINT IDM_TAB_SPLIT_RIGHT = 2002;
@@ -205,35 +203,17 @@ void MainWindow::apply_dwm_backdrop() {
     DWORD corner = kDwmwcpRound;
     (void)DwmSetWindowAttribute(hwnd_, kDwmwaWindowCornerPreference, &corner, sizeof(corner));
 
-    const bool dwm_glass = config_.transparent_background && config_.backdrop != BackdropStyle::None;
-    const bool clear_layered = config_.transparent_background && config_.backdrop == BackdropStyle::None;
-
-    const LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
-    if (clear_layered) {
-        if ((ex & WS_EX_LAYERED) == 0) {
-            SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex | WS_EX_LAYERED);
-        }
-        const float eff = std::clamp(config_.opacity, 0.30f, 1.0f);
-        const BYTE alpha_byte = static_cast<BYTE>(std::lround(eff * 255.0f));
-        SetLayeredWindowAttributes(hwnd_, 0, alpha_byte, LWA_ALPHA);
-    } else if ((ex & WS_EX_LAYERED) != 0) {
-        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
-        RedrawWindow(hwnd_, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
-    }
+    // Allow our Windows.UI.Composition HostBackdropBrush to sample pixels behind the HWND
+    // for real-time configurable GPU Gaussian blur, while keeping OS system backdrops disabled.
+    BOOL use_host_backdrop = TRUE;
+    (void)DwmSetWindowAttribute(hwnd_, kDwmwaUseHostBackdropBrush, &use_host_backdrop, sizeof(use_host_backdrop));
 
     int backdrop = kDwmSbtNone;
-    if (dwm_glass) {
-        if (config_.backdrop == BackdropStyle::Mica) backdrop = kDwmSbtMainWindow;
-        else if (config_.backdrop == BackdropStyle::MicaAlt) backdrop = kDwmSbtTabbedWindow;
-        else if (config_.backdrop == BackdropStyle::Acrylic) backdrop = kDwmSbtTransientWindow;
-    }
     (void)DwmSetWindowAttribute(hwnd_, kDwmwaSystemBackdropType, &backdrop, sizeof(backdrop));
 
-    // When DWM glass transparency is enabled (Mica / Mica Alt / Acrylic), extend the DWM sheet
-    // across the entire client area so our premultiplied Direct2D alpha lets the OS backdrop shine
-    // through while terminal text remains 100% crisp and opaque. Otherwise extend 1px at top for
-    // Windows 11 rounded corners & drop shadow.
-    const MARGINS margins = dwm_glass ? MARGINS{-1, -1, -1, -1} : MARGINS{0, 0, 1, 0};
+    // Keeping {0, 0, 1, 0} eliminates ghost native caption buttons while preserving
+    // crisp Windows 11 rounded corners, 1px frame border, drop shadow, and Aero Snap.
+    const MARGINS margins{0, 0, 1, 0};
     (void)DwmExtendFrameIntoClientArea(hwnd_, &margins);
 }
 
@@ -274,7 +254,7 @@ bool MainWindow::create(
     const int pos_y = screen_pos.has_value() ? std::max(0L, screen_pos->y - 20L) : CW_USEDEFAULT;
 
     hwnd_ = CreateWindowExW(
-        0, L"ZeroTermMainWindow", L"ZeroTerm",
+        WS_EX_NOREDIRECTIONBITMAP, L"ZeroTermMainWindow", L"ZeroTerm",
         WS_OVERLAPPEDWINDOW,
         pos_x, pos_y, init_w, init_h,
         nullptr, nullptr, hinst, this);
@@ -387,7 +367,12 @@ void MainWindow::rebind_pane_callbacks(Pane& pane) {
             }
         }
     };
-    raw->buffer.on_bell = []() {
+    raw->buffer.on_bell = [raw]() {
+        if (HWND h = raw->owner_hwnd.load(std::memory_order_acquire)) {
+            if (auto* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(h, GWLP_USERDATA))) {
+                if (self->config_.mute_bell) return;
+            }
+        }
         MessageBeep(MB_OK);
     };
     raw->buffer.on_clipboard_write = [raw](std::string_view text) {
@@ -817,8 +802,17 @@ SettingsCallbacks MainWindow::make_settings_callbacks() {
         const auto p = ConfigManager::app_data_dir();
         ShellExecuteW(hwnd_, L"explore", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     };
+    cb.on_open_url = [this](std::wstring_view url) {
+        if (url.starts_with(L"https://")) {
+            const std::wstring target(url);
+            ShellExecuteW(hwnd_, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    };
     cb.on_read_clipboard = [this]() -> std::string {
         return clipboard_read_utf8(hwnd_);
+    };
+    cb.on_copy_clipboard = [this](std::string_view text) {
+        (void)clipboard_write_utf8(hwnd_, text);
     };
     cb.on_repaint = [this]() {
         request_repaint();
@@ -1010,6 +1004,7 @@ void MainWindow::restore_session(const SavedSession& sess) {
 void MainWindow::apply_live_config_change() {
     (void)ConfigManager::save_default(config_);
     apply_dwm_backdrop();
+    renderer_.update_backdrop(config_);
     (void)renderer_.rebuild_fonts(config_);
     renderer_.update_background(config_);
     resize_all_tabs();
@@ -1405,6 +1400,7 @@ void MainWindow::drain_pane_rx(Pane& pane) {
 void MainWindow::reload_config() {
     config_ = ConfigManager::load_default();
     apply_dwm_backdrop();
+    renderer_.update_backdrop(config_);
     (void)renderer_.rebuild_fonts(config_);
     renderer_.update_background(config_);
     resize_all_tabs();
@@ -1452,6 +1448,10 @@ void MainWindow::perform_action(int action_id) {
                     }
                 }
                 if (p->buffer.modes().bracketed_paste) {
+                    if (!p->buffer.modes().alt_screen) {
+                        p->paste_highlight_pending = true;
+                        p->paste_start_abs_line = p->buffer.cursor_abs_line();
+                    }
                     p->send("\x1b[200~" + norm + "\x1b[201~");
                 } else {
                     p->send(norm);
@@ -1765,7 +1765,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp != SIZE_MINIMIZED) {
             renderer_.resize(LOWORD(lp), HIWORD(lp));
             resize_all_tabs(!in_size_move_);
-            request_repaint();
+            RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         }
         return 0;
 
@@ -2166,6 +2166,16 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             if (auto seq = translate_keydown(vk, ctrl, shift, alt, p->buffer.modes())) {
                 p->buffer.reset_viewport_scroll();
                 p->buffer.clear_selection();
+                if (vk == VK_RETURN) {
+                    p->paste_highlight_pending = false;
+                } else if (seq->size() == 1 && (*seq)[0] == '\x03' && !p->buffer.modes().alt_screen) {
+                    // Ctrl+C arrives via translate_keydown (not WM_CHAR): strip bracketed-paste
+                    // reverse-video highlight that Bash/Readline leaves behind on SIGINT.
+                    const int cur_abs = p->buffer.cursor_abs_line();
+                    const int start_abs = p->paste_highlight_pending ? p->paste_start_abs_line : cur_abs;
+                    p->buffer.clear_inverse_in_abs_range(start_abs, cur_abs);
+                    p->paste_highlight_pending = false;
+                }
                 p->send(*seq);
                 cursor_blink_on_ = true;
                 request_repaint();
@@ -2201,6 +2211,14 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
             if (!bytes.empty()) {
                 p->buffer.reset_viewport_scroll();
                 p->buffer.clear_selection();
+                if (bytes.size() == 1 && bytes[0] == '\x03' && !p->buffer.modes().alt_screen) {
+                    // Ctrl+C cancels pasted command: clear bracketed-paste reverse-video highlight
+                    // that Bash/Readline leaves behind on SIGINT.
+                    const int cur_abs = p->buffer.cursor_abs_line();
+                    const int start_abs = p->paste_highlight_pending ? p->paste_start_abs_line : cur_abs;
+                    p->buffer.clear_inverse_in_abs_range(start_abs, cur_abs);
+                    p->paste_highlight_pending = false;
+                }
                 p->send(bytes);
                 cursor_blink_on_ = true;
                 request_repaint();

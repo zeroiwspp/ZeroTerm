@@ -55,7 +55,7 @@ public:
     [[nodiscard]] bool needs_animation_tick() const noexcept { return !status_text_.empty() && status_auto_fade_ && !status_is_error_; }
 
     void render(
-        ID2D1HwndRenderTarget* target,
+        ID2D1RenderTarget* target,
         ID2D1SolidColorBrush* brush,
         const SettingsFonts& fonts,
         D2D1_RECT_F bounds,

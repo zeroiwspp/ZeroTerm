@@ -21,7 +21,8 @@ rows = 34
 padding = 8
 opacity = 0.80
 transparent_background = false
-backdrop = "mica"
+backdrop = "none"
+backdrop_blur = 16.0
 title_format = "ZeroTerm"
 
 [font]
@@ -34,6 +35,7 @@ line_height = 1.15
 scrollback_lines = 10000
 cursor_style = "block"
 cursor_blink = true
+mute_bell = false
 copy_on_select = false
 scroll_on_paste = true
 term = "xterm-256color"
@@ -80,10 +82,11 @@ AppConfig parse_toml_table(const toml::Table& root) {
         if (auto v = toml::find_string(*win, "title_format")) cfg.title_format = std::string(*v);
         if (auto v = toml::find_bool(*win, "auto_restore_session")) cfg.auto_restore_session = *v;
         if (auto v = toml::find_string(*win, "backdrop")) {
-            if (*v == "mica") cfg.backdrop = BackdropStyle::Mica;
-            else if (*v == "mica_alt") cfg.backdrop = BackdropStyle::MicaAlt;
-            else if (*v == "acrylic") cfg.backdrop = BackdropStyle::Acrylic;
+            if (*v == "blur" || *v == "acrylic") cfg.backdrop = BackdropStyle::Blur;
             else cfg.backdrop = BackdropStyle::None;
+        }
+        if (auto v = toml::find_number(*win, "backdrop_blur")) {
+            cfg.backdrop_blur = std::clamp(static_cast<float>(*v), 0.0f, 60.0f);
         }
     }
 
@@ -98,6 +101,7 @@ AppConfig parse_toml_table(const toml::Table& root) {
         if (auto v = toml::find_int(*term, "scrollback_lines"))
             cfg.scrollback_lines = std::clamp(static_cast<int>(*v), 0, 200000);
         if (auto v = toml::find_bool(*term, "cursor_blink")) cfg.cursor_blink = *v;
+        if (auto v = toml::find_bool(*term, "mute_bell")) cfg.mute_bell = *v;
         if (auto v = toml::find_bool(*term, "copy_on_select")) cfg.copy_on_select = *v;
         if (auto v = toml::find_bool(*term, "scroll_on_paste")) cfg.scroll_on_paste = *v;
         if (auto v = toml::find_bool(*term, "allow_osc52_clipboard")) cfg.allow_osc52_clipboard = *v;
@@ -244,9 +248,7 @@ std::string color_to_hex(Color c) {
 
 const char* backdrop_to_string(BackdropStyle b) noexcept {
     switch (b) {
-    case BackdropStyle::Mica: return "mica";
-    case BackdropStyle::MicaAlt: return "mica_alt";
-    case BackdropStyle::Acrylic: return "acrylic";
+    case BackdropStyle::Blur: return "blur";
     case BackdropStyle::None:
     default: return "none";
     }
@@ -294,6 +296,7 @@ bool ConfigManager::save_to_file(const AppConfig& cfg, const std::filesystem::pa
         out << "opacity = " << cfg.opacity << "\n";
         out << "transparent_background = " << (cfg.transparent_background ? "true" : "false") << "\n";
         out << "backdrop = " << toml::quote_string(backdrop_to_string(cfg.backdrop)) << "\n";
+        out << "backdrop_blur = " << cfg.backdrop_blur << "\n";
         out << "title_format = " << toml::quote_string(cfg.title_format) << "\n";
         out << "auto_restore_session = " << (cfg.auto_restore_session ? "true" : "false") << "\n\n";
 
@@ -307,6 +310,7 @@ bool ConfigManager::save_to_file(const AppConfig& cfg, const std::filesystem::pa
         out << "scrollback_lines = " << cfg.scrollback_lines << "\n";
         out << "cursor_style = " << toml::quote_string(cursor_style_to_string(cfg.cursor_style)) << "\n";
         out << "cursor_blink = " << (cfg.cursor_blink ? "true" : "false") << "\n";
+        out << "mute_bell = " << (cfg.mute_bell ? "true" : "false") << "\n";
         out << "copy_on_select = " << (cfg.copy_on_select ? "true" : "false") << "\n";
         out << "scroll_on_paste = " << (cfg.scroll_on_paste ? "true" : "false") << "\n";
         out << "allow_osc52_clipboard = " << (cfg.allow_osc52_clipboard ? "true" : "false") << "\n";

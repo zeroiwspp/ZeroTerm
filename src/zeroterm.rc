@@ -5,8 +5,8 @@
 IDI_ZEROTERM ICON "../assets/ZeroTerm.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION     0,1,0,0
- PRODUCTVERSION  0,1,0,0
+ FILEVERSION     0,4,0,0
+ PRODUCTVERSION  0,4,0,0
  FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 #ifdef _DEBUG
  FILEFLAGS       VS_FF_DEBUG
@@ -23,12 +23,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "ZeroTerm"
             VALUE "FileDescription",  "ZeroTerm — Native SSH, SFTP & Terminal Client"
-            VALUE "FileVersion",      "0.1.0.0"
+            VALUE "FileVersion",      "0.4.0.0"
             VALUE "InternalName",     "ZeroTerm"
             VALUE "LegalCopyright",   "Copyright © 2026 ZeroTerm"
             VALUE "OriginalFilename", "ZeroTerm.exe"
             VALUE "ProductName",      "ZeroTerm"
-            VALUE "ProductVersion",   "0.1.0"
+            VALUE "ProductVersion",   "0.4.0"
         END
     END
     BLOCK "VarFileInfo"

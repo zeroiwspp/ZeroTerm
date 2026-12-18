@@ -7,7 +7,7 @@ if(POLICY CMP0141)
 endif()
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:DebugDLL>")
-project(ZeroTerm VERSION 0.1.0 LANGUAGES CXX)
+project(ZeroTerm VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -83,6 +83,7 @@ target_link_libraries(zeroterm_core PUBLIC
 add_executable(ZeroTerm WIN32
     src/main.cpp
     src/zeroterm.rc
+    src/zeroterm.manifest
     src/ui/renderer.cpp
     src/ui/input.cpp
     src/ui/profile_dialog.cpp
@@ -93,6 +94,11 @@ add_executable(ZeroTerm WIN32
 target_link_libraries(ZeroTerm PRIVATE
     zeroterm_core
     d2d1
+    d3d11
+    dxgi
+    dcomp
+    dxguid
+    runtimeobject
     dwrite
     dwmapi
     windowscodecs

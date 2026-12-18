@@ -1,16 +1,32 @@
 #include "ui/renderer.hpp"
 #include "core/secure_string.hpp"
 
+#include <d2d1effects.h>
+#include <roapi.h>
 #include <wincodec.h>
+#include <windows.foundation.h>
+#include <windows.graphics.effects.h>
+#include <windows.graphics.effects.interop.h>
+#include <windows.ui.composition.desktop.h>
+#include <windows.ui.composition.h>
+#include <windows.ui.composition.interop.h>
+#include <winstring.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <cwchar>
 #include <string>
 
 namespace zt::ui {
 
 namespace {
+
+namespace WUC = ABI::Windows::UI::Composition;
+namespace WUCD = ABI::Windows::UI::Composition::Desktop;
+namespace WGE = ABI::Windows::Graphics::Effects;
+namespace WF = ABI::Windows::Foundation;
 
 template <typename T>
 void safe_release(T*& p) noexcept {
@@ -19,6 +35,155 @@ void safe_release(T*& p) noexcept {
         p = nullptr;
     }
 }
+
+// Zero-dependency COM implementation of D2D1 GaussianBlur IGraphicsEffect + IGraphicsEffectD2D1Interop
+// for real-time hardware-accelerated blur behind the window via Windows.UI.Composition BackdropBrush.
+class HostGaussianBlurEffect final : public WGE::IGraphicsEffect,
+                                     public WGE::IGraphicsEffectD2D1Interop {
+public:
+    HostGaussianBlurEffect(float blur_amount, WGE::IGraphicsEffectSource* source) noexcept
+        : blur_amount_(blur_amount), source_(source) {
+        if (source_) source_->AddRef();
+        (void)WindowsCreateString(L"ZTBlur", 6, &name_);
+    }
+
+    ~HostGaussianBlurEffect() {
+        safe_release(source_);
+        if (name_) {
+            WindowsDeleteString(name_);
+            name_ = nullptr;
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IInspectable) ||
+            riid == __uuidof(WGE::IGraphicsEffect) || riid == __uuidof(WGE::IGraphicsEffectSource)) {
+            *ppv = static_cast<WGE::IGraphicsEffect*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == __uuidof(WGE::IGraphicsEffectD2D1Interop)) {
+            *ppv = static_cast<WGE::IGraphicsEffectD2D1Interop*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return ref_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetIids(ULONG* count, IID** iids) override {
+        if (count) *count = 0;
+        if (iids) *iids = nullptr;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING* name) override {
+        return WindowsCreateString(L"ZeroTerm.HostGaussianBlurEffect", 31, name);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetTrustLevel(TrustLevel* tl) override {
+        if (tl) *tl = BaseTrust;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE get_Name(HSTRING* name) override {
+        return WindowsDuplicateString(name_, name);
+    }
+
+    HRESULT STDMETHODCALLTYPE put_Name(HSTRING name) override {
+        if (name_) {
+            WindowsDeleteString(name_);
+            name_ = nullptr;
+        }
+        return WindowsDuplicateString(name, &name_);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetEffectId(GUID* id) override {
+        if (!id) return E_POINTER;
+        *id = CLSID_D2D1GaussianBlur;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetNamedPropertyMapping(
+        LPCWSTR name, UINT* index, WGE::GRAPHICS_EFFECT_PROPERTY_MAPPING* mapping) override {
+        if (!name || !index || !mapping) return E_POINTER;
+        if (std::wcscmp(name, L"BlurAmount") == 0) {
+            *index = D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION;
+            *mapping = WGE::GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPropertyCount(UINT* count) override {
+        if (!count) return E_POINTER;
+        *count = 3;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetProperty(UINT index, WF::IPropertyValue** value) override {
+        if (!value) return E_POINTER;
+        *value = nullptr;
+
+        HSTRING cls = nullptr;
+        const wchar_t* pv_cls = RuntimeClass_Windows_Foundation_PropertyValue;
+        HRESULT hr = WindowsCreateString(pv_cls, static_cast<UINT32>(std::wcslen(pv_cls)), &cls);
+        if (FAILED(hr)) return hr;
+
+        WF::IPropertyValueStatics* statics = nullptr;
+        hr = RoGetActivationFactory(cls, __uuidof(WF::IPropertyValueStatics), reinterpret_cast<void**>(&statics));
+        WindowsDeleteString(cls);
+        if (FAILED(hr) || !statics) return hr;
+
+        IInspectable* insp = nullptr;
+        if (index == D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION) {
+            hr = statics->CreateSingle(blur_amount_, &insp);
+        } else if (index == D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION) {
+            hr = statics->CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, &insp);
+        } else if (index == D2D1_GAUSSIANBLUR_PROP_BORDER_MODE) {
+            hr = statics->CreateUInt32(D2D1_BORDER_MODE_HARD, &insp);
+        } else {
+            hr = E_INVALIDARG;
+        }
+        statics->Release();
+
+        if (SUCCEEDED(hr) && insp) {
+            hr = insp->QueryInterface(__uuidof(WF::IPropertyValue), reinterpret_cast<void**>(value));
+            insp->Release();
+        }
+        return hr;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSource(UINT index, WGE::IGraphicsEffectSource** source) override {
+        if (!source || index != 0 || !source_) return E_INVALIDARG;
+        source_->AddRef();
+        *source = source_;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSourceCount(UINT* count) override {
+        if (!count) return E_POINTER;
+        *count = 1;
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> ref_{1};
+    float blur_amount_ = 16.0f;
+    WGE::IGraphicsEffectSource* source_ = nullptr;
+    HSTRING name_ = nullptr;
+};
 
 void append_utf16(std::wstring& dst, uint32_t cp) {
     if (cp < 0x20 || cp == 0x7F) {
@@ -63,6 +228,207 @@ float compute_tab_width(float total_dip_w, size_t tab_count, TopBarActions a) no
 
 } // namespace
 
+struct Renderer::WinCompState {
+    WUC::ICompositor* compositor = nullptr;
+    WUC::ICompositor2* compositor2 = nullptr;
+    WUC::ICompositorInterop* comp_interop = nullptr;
+    WUCD::ICompositorDesktopInterop* desktop_interop = nullptr;
+    WUCD::IDesktopWindowTarget* desktop_target = nullptr;
+    WUC::ICompositionTarget* comp_target = nullptr;
+    WUC::IContainerVisual* root_container = nullptr;
+    WUC::IVisual* root_visual = nullptr;
+    WUC::IVisualCollection* children = nullptr;
+    WUC::ISpriteVisual* blur_sprite = nullptr;
+    WUC::IVisual* blur_visual = nullptr;
+    WUC::ICompositionBackdropBrush* backdrop = nullptr;
+    WUC::ICompositionBrush* backdrop_brush = nullptr;
+    WUC::ICompositionSurface* swap_surface = nullptr;
+    WUC::ICompositionSurfaceBrush* swap_brush = nullptr;
+    WUC::ISpriteVisual* content_sprite = nullptr;
+    WUC::IVisual* content_visual = nullptr;
+
+    ~WinCompState() { reset(); }
+
+    void reset() noexcept {
+        if (comp_target) (void)comp_target->put_Root(nullptr);
+        safe_release(content_visual);
+        safe_release(content_sprite);
+        safe_release(swap_brush);
+        safe_release(swap_surface);
+        safe_release(backdrop_brush);
+        safe_release(backdrop);
+        safe_release(blur_visual);
+        safe_release(blur_sprite);
+        safe_release(children);
+        safe_release(root_visual);
+        safe_release(root_container);
+        safe_release(comp_target);
+        safe_release(desktop_target);
+        safe_release(desktop_interop);
+        safe_release(comp_interop);
+        safe_release(compositor2);
+        safe_release(compositor);
+    }
+
+    bool init(HWND hwnd, IDXGISwapChain1* swap_chain) noexcept {
+        reset();
+        if (!hwnd || !swap_chain) return false;
+
+        HSTRING hcomp = nullptr;
+        const wchar_t* comp_cls = RuntimeClass_Windows_UI_Composition_Compositor;
+        if (FAILED(WindowsCreateString(comp_cls, static_cast<UINT32>(std::wcslen(comp_cls)), &hcomp))) {
+            return false;
+        }
+        IInspectable* insp = nullptr;
+        const HRESULT hr_act = RoActivateInstance(hcomp, &insp);
+        WindowsDeleteString(hcomp);
+        if (FAILED(hr_act) || !insp) {
+            return false;
+        }
+
+        const bool qi_ok =
+            SUCCEEDED(insp->QueryInterface(__uuidof(WUC::ICompositor), reinterpret_cast<void**>(&compositor))) &&
+            SUCCEEDED(insp->QueryInterface(__uuidof(WUC::ICompositor2), reinterpret_cast<void**>(&compositor2))) &&
+            SUCCEEDED(insp->QueryInterface(__uuidof(WUC::ICompositorInterop), reinterpret_cast<void**>(&comp_interop))) &&
+            SUCCEEDED(insp->QueryInterface(__uuidof(WUCD::ICompositorDesktopInterop), reinterpret_cast<void**>(&desktop_interop)));
+        insp->Release();
+        if (!qi_ok || !compositor || !compositor2 || !comp_interop || !desktop_interop) {
+            reset();
+            return false;
+        }
+
+        if (FAILED(desktop_interop->CreateDesktopWindowTarget(hwnd, TRUE, &desktop_target)) || !desktop_target ||
+            FAILED(desktop_target->QueryInterface(__uuidof(WUC::ICompositionTarget), reinterpret_cast<void**>(&comp_target))) || !comp_target) {
+            reset();
+            return false;
+        }
+
+        auto set_full_relative = [](WUC::IVisual* vis) {
+            if (!vis) return;
+            WUC::IVisual2* v2 = nullptr;
+            if (SUCCEEDED(vis->QueryInterface(__uuidof(WUC::IVisual2), reinterpret_cast<void**>(&v2))) && v2) {
+                (void)v2->put_RelativeSizeAdjustment({1.0f, 1.0f});
+                v2->Release();
+            }
+        };
+
+        if (FAILED(compositor->CreateContainerVisual(&root_container)) || !root_container ||
+            FAILED(root_container->QueryInterface(__uuidof(WUC::IVisual), reinterpret_cast<void**>(&root_visual))) || !root_visual ||
+            FAILED(root_container->get_Children(&children)) || !children) {
+            reset();
+            return false;
+        }
+        set_full_relative(root_visual);
+        if (FAILED(comp_target->put_Root(root_visual))) {
+            reset();
+            return false;
+        }
+
+        // Bottom child: unblurred BackdropBrush + configurable D2D1 Gaussian blur visual
+        // (CreateBackdropBrush samples live raw pixels behind our visual without Win11's ~30px
+        // HostBackdropBrush pre-blur, giving true continuous 0..60 px Gaussian blur.)
+        if (FAILED(compositor->CreateSpriteVisual(&blur_sprite)) || !blur_sprite ||
+            FAILED(blur_sprite->QueryInterface(__uuidof(WUC::IVisual), reinterpret_cast<void**>(&blur_visual))) || !blur_visual) {
+            reset();
+            return false;
+        }
+        set_full_relative(blur_visual);
+        (void)blur_visual->put_IsVisible(FALSE);
+        if (SUCCEEDED(compositor2->CreateBackdropBrush(&backdrop)) && backdrop) {
+            (void)backdrop->QueryInterface(__uuidof(WUC::ICompositionBrush), reinterpret_cast<void**>(&backdrop_brush));
+        }
+        (void)children->InsertAtBottom(blur_visual);
+
+        // Top child: Direct2D premultiplied-alpha DXGI swapchain surface
+        if (FAILED(comp_interop->CreateCompositionSurfaceForSwapChain(swap_chain, &swap_surface)) || !swap_surface ||
+            FAILED(compositor->CreateSurfaceBrushWithSurface(swap_surface, &swap_brush)) || !swap_brush) {
+            reset();
+            return false;
+        }
+        (void)swap_brush->put_Stretch(WUC::CompositionStretch_Fill);
+
+        WUC::ICompositionBrush* swap_cbrush = nullptr;
+        if (FAILED(swap_brush->QueryInterface(__uuidof(WUC::ICompositionBrush), reinterpret_cast<void**>(&swap_cbrush))) || !swap_cbrush) {
+            reset();
+            return false;
+        }
+
+        const bool content_ok =
+            SUCCEEDED(compositor->CreateSpriteVisual(&content_sprite)) && content_sprite &&
+            SUCCEEDED(content_sprite->put_Brush(swap_cbrush)) &&
+            SUCCEEDED(content_sprite->QueryInterface(__uuidof(WUC::IVisual), reinterpret_cast<void**>(&content_visual))) && content_visual;
+        swap_cbrush->Release();
+        if (!content_ok) {
+            reset();
+            return false;
+        }
+        set_full_relative(content_visual);
+        (void)children->InsertAtTop(content_visual);
+        return true;
+    }
+
+    void set_blur(bool enabled, float radius) noexcept {
+        if (!blur_visual || !blur_sprite) return;
+        if (!enabled || !backdrop_brush || !compositor) {
+            (void)blur_visual->put_IsVisible(FALSE);
+            return;
+        }
+
+        const float sigma = std::clamp(radius, 0.0f, 60.0f);
+        if (sigma < 0.1f) {
+            (void)blur_visual->put_IsVisible(FALSE);
+            return;
+        }
+
+        HSTRING hsrc_cls = nullptr;
+        HSTRING hsrc_name = nullptr;
+        const wchar_t* src_cls = RuntimeClass_Windows_UI_Composition_CompositionEffectSourceParameter;
+        if (FAILED(WindowsCreateString(src_cls, static_cast<UINT32>(std::wcslen(src_cls)), &hsrc_cls)) ||
+            FAILED(WindowsCreateString(L"Source", 6, &hsrc_name))) {
+            if (hsrc_cls) WindowsDeleteString(hsrc_cls);
+            if (hsrc_name) WindowsDeleteString(hsrc_name);
+            return;
+        }
+
+        WUC::ICompositionEffectSourceParameterFactory* src_fac = nullptr;
+        WUC::ICompositionEffectSourceParameter* src_param = nullptr;
+        WGE::IGraphicsEffectSource* eff_src = nullptr;
+
+        if (SUCCEEDED(RoGetActivationFactory(hsrc_cls, __uuidof(WUC::ICompositionEffectSourceParameterFactory),
+                                             reinterpret_cast<void**>(&src_fac))) && src_fac &&
+            SUCCEEDED(src_fac->Create(hsrc_name, &src_param)) && src_param &&
+            SUCCEEDED(src_param->QueryInterface(__uuidof(WGE::IGraphicsEffectSource),
+                                                reinterpret_cast<void**>(&eff_src))) && eff_src) {
+            auto* blur_eff = new HostGaussianBlurEffect(sigma, eff_src);
+            WUC::ICompositionEffectFactory* eff_fac = nullptr;
+            if (SUCCEEDED(compositor->CreateEffectFactory(blur_eff, &eff_fac)) && eff_fac) {
+                WUC::ICompositionEffectBrush* eff_brush = nullptr;
+                if (SUCCEEDED(eff_fac->CreateBrush(&eff_brush)) && eff_brush) {
+                    (void)eff_brush->SetSourceParameter(hsrc_name, backdrop_brush);
+                    WUC::ICompositionBrush* cb = nullptr;
+                    if (SUCCEEDED(eff_brush->QueryInterface(__uuidof(WUC::ICompositionBrush),
+                                                            reinterpret_cast<void**>(&cb))) && cb) {
+                        (void)blur_sprite->put_Brush(cb);
+                        (void)blur_visual->put_IsVisible(TRUE);
+                        cb->Release();
+                    }
+                    eff_brush->Release();
+                }
+                eff_fac->Release();
+            }
+            blur_eff->Release();
+        }
+
+        safe_release(eff_src);
+        safe_release(src_param);
+        safe_release(src_fac);
+        WindowsDeleteString(hsrc_name);
+        WindowsDeleteString(hsrc_cls);
+    }
+};
+
+Renderer::Renderer() = default;
+
 Renderer::~Renderer() {
     shutdown();
 }
@@ -77,7 +443,12 @@ bool Renderer::initialize(HWND hwnd, const AppConfig& config) {
     pixel_w_ = static_cast<uint32_t>(std::max<LONG>(1, rc.right - rc.left));
     pixel_h_ = static_cast<uint32_t>(std::max<LONG>(1, rc.bottom - rc.top));
 
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d_factory_))) {
+    D2D1_FACTORY_OPTIONS factory_opts{};
+    if (FAILED(D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            __uuidof(ID2D1Factory1),
+            &factory_opts,
+            reinterpret_cast<void**>(&d2d_factory_)))) {
         return false;
     }
     if (FAILED(DWriteCreateFactory(
@@ -92,6 +463,7 @@ bool Renderer::initialize(HWND hwnd, const AppConfig& config) {
     if (!ensure_device_resources()) {
         return false;
     }
+    update_backdrop(config);
     update_background(config);
     return true;
 }
@@ -118,27 +490,147 @@ void Renderer::shutdown() noexcept {
 void Renderer::discard_device_resources() noexcept {
     safe_release(bg_bitmap_);
     safe_release(brush_);
+    if (target_) {
+        target_->SetTarget(nullptr);
+    }
+    safe_release(backbuffer_bitmap_);
+    if (win_comp_) {
+        win_comp_->reset();
+        win_comp_.reset();
+    }
+    safe_release(dcomp_visual_);
+    safe_release(dcomp_target_);
+    safe_release(dcomp_device_);
+    safe_release(swap_chain_);
     safe_release(target_);
+    safe_release(d2d_device_);
+    safe_release(dxgi_device_);
+    safe_release(d3d_device_);
+}
+
+bool Renderer::bind_swap_chain_bitmap() {
+    if (!swap_chain_ || !target_) return false;
+    target_->SetTarget(nullptr);
+    safe_release(backbuffer_bitmap_);
+
+    IDXGISurface* surface = nullptr;
+    if (FAILED(swap_chain_->GetBuffer(0, __uuidof(IDXGISurface), reinterpret_cast<void**>(&surface))) || !surface) {
+        return false;
+    }
+    const D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        dpi_, dpi_);
+    const HRESULT hr = target_->CreateBitmapFromDxgiSurface(surface, &bp, &backbuffer_bitmap_);
+    surface->Release();
+    if (FAILED(hr) || !backbuffer_bitmap_) {
+        return false;
+    }
+    target_->SetTarget(backbuffer_bitmap_);
+    target_->SetDpi(dpi_, dpi_);
+    target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    return true;
 }
 
 bool Renderer::ensure_device_resources() {
-    if (target_) return true;
+    if (target_ && swap_chain_ && backbuffer_bitmap_) return true;
     if (!d2d_factory_ || !hwnd_) return false;
 
-    D2D1_RENDER_TARGET_PROPERTIES rt_props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        dpi_, dpi_);
+    discard_device_resources();
 
-    D2D1_HWND_RENDER_TARGET_PROPERTIES hwnd_props = D2D1::HwndRenderTargetProperties(
-        hwnd_,
-        D2D1::SizeU(std::max<uint32_t>(1, pixel_w_), std::max<uint32_t>(1, pixel_h_)),
-        D2D1_PRESENT_OPTIONS_IMMEDIATELY);
-
-    if (FAILED(d2d_factory_->CreateHwndRenderTarget(rt_props, hwnd_props, &target_))) {
+    // 1. Direct3D 11 device (BGRA support required for Direct2D 1.1; hardware first, WARP fallback)
+    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    static constexpr D3D_FEATURE_LEVEL kLevels[] = {
+        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
+        D3D_FEATURE_LEVEL_9_3,  D3D_FEATURE_LEVEL_9_1,
+    };
+    HRESULT hr = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+        kLevels, static_cast<UINT>(std::size(kLevels)), D3D11_SDK_VERSION,
+        &d3d_device_, nullptr, nullptr);
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
+            kLevels, static_cast<UINT>(std::size(kLevels)), D3D11_SDK_VERSION,
+            &d3d_device_, nullptr, nullptr);
+    }
+    if (FAILED(hr) || !d3d_device_) {
+        discard_device_resources();
         return false;
     }
-    target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+
+    if (FAILED(d3d_device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_device_))) ||
+        !dxgi_device_) {
+        discard_device_resources();
+        return false;
+    }
+
+    // 2. Direct2D 1.1 device & context
+    if (FAILED(d2d_factory_->CreateDevice(dxgi_device_, &d2d_device_)) || !d2d_device_) {
+        discard_device_resources();
+        return false;
+    }
+    if (FAILED(d2d_device_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &target_)) || !target_) {
+        discard_device_resources();
+        return false;
+    }
+
+    // 3. DXGI 1.2 Composition SwapChain with true premultiplied alpha so desktop pixels and our
+    //    GPU Gaussian blur layer composite cleanly behind Direct2D while text stays 100% opaque and sharp!
+    IDXGIAdapter* adapter = nullptr;
+    IDXGIFactory2* dxgi_factory = nullptr;
+    if (FAILED(dxgi_device_->GetAdapter(&adapter)) || !adapter ||
+        FAILED(adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&dxgi_factory))) || !dxgi_factory) {
+        safe_release(adapter);
+        safe_release(dxgi_factory);
+        discard_device_resources();
+        return false;
+    }
+    adapter->Release();
+
+    DXGI_SWAP_CHAIN_DESC1 scd{};
+    scd.Width = std::max<uint32_t>(1, pixel_w_);
+    scd.Height = std::max<uint32_t>(1, pixel_h_);
+    scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    scd.Stereo = FALSE;
+    scd.SampleDesc.Count = 1;
+    scd.SampleDesc.Quality = 0;
+    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 2;
+    scd.Scaling = DXGI_SCALING_STRETCH;
+    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+
+    hr = dxgi_factory->CreateSwapChainForComposition(dxgi_device_, &scd, nullptr, &swap_chain_);
+    dxgi_factory->Release();
+    if (FAILED(hr) || !swap_chain_) {
+        discard_device_resources();
+        return false;
+    }
+
+    // 4. Bind swap chain into a Windows.UI.Composition visual tree (bottom: GPU Gaussian blur
+    //    over HostBackdropBrush; top: our premultiplied Direct2D swapchain). Falls back cleanly
+    //    to classic DirectComposition if WinRT composition is unavailable.
+    auto wc = std::make_unique<WinCompState>();
+    if (wc->init(hwnd_, swap_chain_)) {
+        win_comp_ = std::move(wc);
+        apply_backdrop_visual();
+    } else if (FAILED(DCompositionCreateDevice(dxgi_device_, __uuidof(IDCompositionDevice), reinterpret_cast<void**>(&dcomp_device_))) ||
+               !dcomp_device_ ||
+               FAILED(dcomp_device_->CreateTargetForHwnd(hwnd_, TRUE, &dcomp_target_)) || !dcomp_target_ ||
+               FAILED(dcomp_device_->CreateVisual(&dcomp_visual_)) || !dcomp_visual_ ||
+               FAILED(dcomp_visual_->SetContent(swap_chain_)) ||
+               FAILED(dcomp_target_->SetRoot(dcomp_visual_)) ||
+               FAILED(dcomp_device_->Commit())) {
+        discard_device_resources();
+        return false;
+    }
+
+    if (!bind_swap_chain_bitmap()) {
+        discard_device_resources();
+        return false;
+    }
 
     if (FAILED(target_->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &brush_))) {
         discard_device_resources();
@@ -302,6 +794,24 @@ void Renderer::rebuild_bg_gpu_bitmap() {
     (void)target_->CreateBitmap(D2D1::SizeU(bg_src_w_, bg_src_h_), cur.data(), bg_src_w_ * 4, props, &bg_bitmap_);
 }
 
+void Renderer::apply_backdrop_visual() {
+    if (win_comp_) {
+        win_comp_->set_blur(backdrop_blur_enabled_, backdrop_blur_radius_);
+    }
+}
+
+void Renderer::update_backdrop(const AppConfig& config) {
+    const bool enable_blur = config.transparent_background && config.backdrop == BackdropStyle::Blur;
+    const float radius = std::clamp(config.backdrop_blur, 0.0f, 60.0f);
+    if (enable_blur == backdrop_blur_enabled_ &&
+        (!enable_blur || std::abs(radius - backdrop_blur_radius_) < 0.05f)) {
+        return;
+    }
+    backdrop_blur_enabled_ = enable_blur;
+    backdrop_blur_radius_ = radius;
+    apply_backdrop_visual();
+}
+
 void Renderer::update_background(const AppConfig& config) {
     const bool path_changed = (config.background_image != bg_cached_path_);
     const bool fx_changed =
@@ -372,15 +882,26 @@ void Renderer::draw_background_image(const AppConfig& config) {
 void Renderer::resize(uint32_t pixel_w, uint32_t pixel_h) {
     pixel_w_ = std::max<uint32_t>(1, pixel_w);
     pixel_h_ = std::max<uint32_t>(1, pixel_h);
-    if (target_) {
-        (void)target_->Resize(D2D1::SizeU(pixel_w_, pixel_h_));
+    if (swap_chain_ && target_) {
+        target_->SetTarget(nullptr);
+        safe_release(backbuffer_bitmap_);
+        const HRESULT hr = swap_chain_->ResizeBuffers(0, pixel_w_, pixel_h_, DXGI_FORMAT_UNKNOWN, 0);
+        if (FAILED(hr) || !bind_swap_chain_bitmap()) {
+            discard_device_resources();
+        } else if (dcomp_device_) {
+            (void)dcomp_device_->Commit();
+        }
     }
 }
 
 void Renderer::set_dpi(float dpi) {
     dpi_ = std::clamp(dpi, 72.0f, 384.0f);
     if (target_) {
-        target_->SetDpi(dpi_, dpi_);
+        if (swap_chain_) {
+            (void)bind_swap_chain_bitmap();
+        } else {
+            target_->SetDpi(dpi_, dpi_);
+        }
     }
 }
 
@@ -602,9 +1123,9 @@ void Renderer::draw_tab_bar(
     const D2D1_SIZE_F sz = target_->GetSize();
     const float cy = kTabBarHeight * 0.5f;
 
-    const bool dwm_glass = config.transparent_background && config.backdrop != BackdropStyle::None;
-    const float bar_alpha = dwm_glass ? std::clamp(config.opacity * 0.72f + 0.16f, 0.16f, 0.90f) : 1.0f;
-    const float tab_alpha = dwm_glass ? std::clamp(config.opacity * 0.65f + 0.10f, 0.10f, 0.88f) : 1.0f;
+    const bool use_alpha = config.transparent_background;
+    const float bar_alpha = use_alpha ? std::clamp(config.opacity * 0.72f + 0.14f, 0.14f, 0.90f) : 1.0f;
+    const float tab_alpha = use_alpha ? std::clamp(config.opacity * 0.65f + 0.10f, 0.10f, 0.88f) : 1.0f;
 
     // Unified integrated titlebar + tab bar background
     brush_->SetColor(to_d2d(config.colors.tab_bar_bg, bar_alpha));
@@ -913,10 +1434,10 @@ void Renderer::draw_welcome(const AppConfig& config) {
 void Renderer::draw_pane_header(const AppConfig& config, const PaneRenderItem& item) {
     const D2D1_RECT_F hrc = D2D1::RectF(item.rect.left, item.rect.top, item.rect.right, item.rect.top + kPaneHeaderHeight);
 
-    const bool dwm_glass = config.transparent_background && config.backdrop != BackdropStyle::None;
-    const float hdr_alpha = dwm_glass
-        ? (item.active ? std::clamp(config.opacity * 0.78f + 0.14f, 0.25f, 0.90f)
-                       : std::clamp(config.opacity * 0.55f + 0.10f, 0.16f, 0.72f))
+    const bool use_alpha = config.transparent_background;
+    const float hdr_alpha = use_alpha
+        ? (item.active ? std::clamp(config.opacity * 0.75f + 0.15f, 0.22f, 0.90f)
+                       : std::clamp(config.opacity * 0.52f + 0.10f, 0.14f, 0.72f))
         : (item.active ? 0.98f : 0.72f);
     brush_->SetColor(to_d2d(config.colors.tab_bar_bg, hdr_alpha));
     target_->FillRectangle(hrc, brush_);
@@ -1463,10 +1984,10 @@ void Renderer::render(
     if (!ensure_device_resources()) return;
 
     target_->BeginDraw();
-    const bool dwm_glass = config.transparent_background && config.backdrop != BackdropStyle::None;
-    if (dwm_glass) {
-        // Clear to fully transparent premultiplied alpha so DWM Mica/Acrylic shows through,
-        // then overlay a hardware-premultiplied theme tint at config.opacity.
+    if (config.transparent_background) {
+        // Clear to fully transparent premultiplied alpha so either Clear (No Blur) or
+        // our GPU Gaussian-blurred HostBackdropBrush shows through cleanly, then overlay
+        // a direct 1:1 theme tint at config.opacity while text stays 100% crisp.
         target_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
         const float tint = std::clamp(config.opacity, 0.0f, 1.0f);
         if (tint > 0.001f) {
@@ -1514,8 +2035,13 @@ void Renderer::render(
     draw_drag_overlay(config, drag_overlay);
     draw_context_menu(config, context_menu);
 
-    const HRESULT hr = target_->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) {
+    HRESULT hr = target_->EndDraw();
+    if (SUCCEEDED(hr) && swap_chain_) {
+        hr = swap_chain_->Present(0, 0);
+    }
+    if (hr == D2DERR_RECREATE_TARGET ||
+        hr == DXGI_ERROR_DEVICE_REMOVED ||
+        hr == DXGI_ERROR_DEVICE_RESET) {
         discard_device_resources();
     }
 }

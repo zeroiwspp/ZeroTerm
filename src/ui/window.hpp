@@ -39,6 +39,8 @@ struct Pane {
     std::atomic<bool> rx_notify_pending{false};
     std::unique_ptr<SftpView> sftp_view;
     bool sftp_open = false;
+    bool paste_highlight_pending = false;
+    int paste_start_abs_line = 0;
     int last_sent_cols = 0;
     int last_sent_rows = 0;
 

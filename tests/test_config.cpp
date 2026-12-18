@@ -15,7 +15,8 @@ ZT_TEST(config_toml_parser_and_app_config) {
 [window]
 cols = 132
 rows = 40
-backdrop = "mica_alt"
+backdrop = "blur"
+backdrop_blur = 24.0
 opacity = 0.75
 transparent_background = true
 
@@ -45,11 +46,14 @@ copy = "Ctrl+Shift+C"
     auto cfg = zt::ConfigManager::load_from_string(sample, &err);
     ZT_ASSERT(err.empty());
     ZT_ASSERT(!cfg.allow_osc52_clipboard); // Off by default for security
+    ZT_ASSERT(!cfg.mute_bell);             // Sound enabled by default
     ZT_ASSERT(cfg.scroll_on_paste);        // On by default for smooth UX
     cfg.scroll_on_paste = false;           // Verify roundtrip of explicit false
+    cfg.mute_bell = true;                  // Verify roundtrip of mute_bell
     ZT_ASSERT_EQ(cfg.cols, 132);
     ZT_ASSERT_EQ(cfg.rows, 40);
-    ZT_ASSERT_EQ(cfg.backdrop, zt::BackdropStyle::MicaAlt);
+    ZT_ASSERT_EQ(cfg.backdrop, zt::BackdropStyle::Blur);
+    ZT_ASSERT(cfg.backdrop_blur > 23.5f && cfg.backdrop_blur < 24.5f);
     ZT_ASSERT(cfg.transparent_background);
     ZT_ASSERT_EQ(cfg.font_family, "JetBrains Mono");
     ZT_ASSERT_EQ(cfg.colors.background.r, 0x11);
@@ -66,14 +70,24 @@ copy = "Ctrl+Shift+C"
     const auto cfg2 = zt::ConfigManager::load_from_file(cfg_tmp, &err);
     ZT_ASSERT(err.empty());
     ZT_ASSERT_EQ(cfg2.cols, 132);
-    ZT_ASSERT_EQ(cfg2.backdrop, zt::BackdropStyle::MicaAlt);
+    ZT_ASSERT_EQ(cfg2.backdrop, zt::BackdropStyle::Blur);
+    ZT_ASSERT(cfg2.backdrop_blur > 23.5f && cfg2.backdrop_blur < 24.5f);
     ZT_ASSERT(cfg2.transparent_background);
     ZT_ASSERT_EQ(cfg2.font_family, "JetBrains Mono");
     ZT_ASSERT_EQ(cfg2.background_image, "C:\\Wallpapers\\dark.png");
     ZT_ASSERT_EQ(cfg2.background_fit, zt::BackgroundFit::Contain);
     ZT_ASSERT(!cfg2.scroll_on_paste);
+    ZT_ASSERT(cfg2.mute_bell);
     ZT_ASSERT_EQ(cfg2.colors.background.r, 0x11);
     std::filesystem::remove(cfg_tmp, ec);
+
+    // Verify legacy Win11 backdrop strings migrate gracefully
+    const auto leg_mica = zt::ConfigManager::load_from_string("[window]\nbackdrop = \"mica\"\nbackdrop_blur = 999\n");
+    ZT_ASSERT_EQ(leg_mica.backdrop, zt::BackdropStyle::None);
+    ZT_ASSERT(leg_mica.backdrop_blur <= 60.0f);
+    const auto leg_acr = zt::ConfigManager::load_from_string("[window]\nbackdrop = \"acrylic\"\nbackdrop_blur = -5\n");
+    ZT_ASSERT_EQ(leg_acr.backdrop, zt::BackdropStyle::Blur);
+    ZT_ASSERT(leg_acr.backdrop_blur >= 0.0f);
 }
 
 ZT_TEST(config_profile_store_never_persists_secrets_to_disk) {

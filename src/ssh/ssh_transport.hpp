@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/secure_string.hpp"
+#include "core/version.hpp"
 #include "crypto/chacha20_poly1305.hpp"
 #include "crypto/cng.hpp"
 #include "crypto/openssh_key.hpp"
@@ -306,7 +307,7 @@ private:
     uintptr_t sock_ = kInvalidSock;
     SshTransport* jump_transport_ = nullptr;
 
-    std::string client_banner_ = "SSH-2.0-ZeroTerm_0.1";
+    std::string client_banner_ = kSshClientBanner;
     std::string server_banner_;
     std::array<uint8_t, 32> session_id_{};
     bool has_session_id_ = false;

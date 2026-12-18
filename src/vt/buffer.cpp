@@ -889,6 +889,72 @@ int TerminalBuffer::view_row_to_abs_line(int view_row) const noexcept {
     return (modes_.alt_screen ? 0 : (sb_count_ - viewport_offset_)) + std::clamp(view_row, 0, rows_ - 1);
 }
 
+void TerminalBuffer::clear_inverse_in_abs_range(int abs_start, int abs_end) noexcept {
+    if (modes_.alt_screen) return;
+    const int max_abs = sb_count_ + rows_ - 1;
+    if (max_abs < 0) return;
+    if (abs_start > abs_end) std::swap(abs_start, abs_end);
+    abs_start = std::clamp(abs_start, 0, max_abs);
+    abs_end = std::clamp(abs_end, 0, max_abs);
+
+    // Include any wrapped continuation lines immediately before abs_start or after abs_end
+    while (abs_start > 0) {
+        const int prev = abs_start - 1;
+        bool prev_wrapped = false;
+        if (prev < sb_count_) {
+            prev_wrapped = scrollback_at(prev).wrapped;
+        } else {
+            const int sr = prev - sb_count_;
+            if (sr >= 0 && sr < rows_) prev_wrapped = row_wrapped_[static_cast<size_t>(sr)];
+        }
+        if (!prev_wrapped) break;
+        --abs_start;
+    }
+    while (abs_end < max_abs) {
+        bool cur_wrapped = false;
+        if (abs_end < sb_count_) {
+            cur_wrapped = scrollback_at(abs_end).wrapped;
+        } else {
+            const int sr = abs_end - sb_count_;
+            if (sr >= 0 && sr < rows_) cur_wrapped = row_wrapped_[static_cast<size_t>(sr)];
+        }
+        if (!cur_wrapped) break;
+        ++abs_end;
+    }
+
+    bool changed = false;
+    if ((pen_attrs_ & CellAttr::Inverse) != 0) {
+        pen_attrs_ &= static_cast<uint16_t>(~CellAttr::Inverse);
+        changed = true;
+    }
+
+    for (int line = abs_start; line <= abs_end; ++line) {
+        if (line < sb_count_) {
+            const int oldest = (sb_head_ - sb_count_ + max_scrollback_) % max_scrollback_;
+            const int idx = (oldest + line) % max_scrollback_;
+            for (Cell& c : sb_ring_[static_cast<size_t>(idx)].cells) {
+                if ((c.attrs & CellAttr::Inverse) != 0) {
+                    c.attrs &= static_cast<uint16_t>(~CellAttr::Inverse);
+                    changed = true;
+                }
+            }
+        } else {
+            const int sr = line - sb_count_;
+            if (sr >= 0 && sr < rows_) {
+                Cell* row = mutable_row(sr);
+                for (int col = 0; col < cols_; ++col) {
+                    if ((row[col].attrs & CellAttr::Inverse) != 0) {
+                        row[col].attrs &= static_cast<uint16_t>(~CellAttr::Inverse);
+                        changed = true;
+                    }
+                }
+                mark_row_dirty(sr);
+            }
+        }
+    }
+    if (changed) mark_all_dirty();
+}
+
 void TerminalBuffer::clear_selection() {
     if (selection_.active) {
         selection_.active = false;
